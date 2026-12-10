@@ -134,7 +134,7 @@ state changes. The states are `starting`, `no_conversation`, `on`, `on_untested`
 `stalled` and `off`. Only `on` and `on_untested` are live: a reader treats any other value,
 including one it does not know, as not live, so a state added later fails safe; `architecture.md` ("When things break: what the bus shows") says what each means for mail.
 `StateStore.list_agents` overlays `waker_dead` on read when the record's waker pid is dead,
-recycled or a zombie (`/proc/<pid>/stat` state `Z`) while the row's `agy` pid lives. Since the
+recycled, a zombie, or unreadable (architecture.md, "Linux and macOS") while the row's `agy` pid lives. Since the
 bridge pushes its registry snapshot from `list_agents`, the overlaid value is what peers mirror.
 `StateStore.delivery_verdict`, behind both the CLI `send` and the MCP `send_message`, returns
 live for such a row only when `wake` is `on` or `on_untested`. Otherwise `send` exits 3, and
@@ -324,7 +324,8 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   It is written only in that same record write. A rollback sets it to `null`, and so does the
   launcher. The Python hook exits early only when `notice_pending` is `null`, `inbox_size_seen`
   is not `null`, and the inbox's current size and inode equal it.
-- `.fast` holds `<offset> <inode>` for the shim, in the format `stat -c '%s %i'` prints. Before
+- `.fast` holds `<offset> <inode>` for the shim, in the format `stat -c '%s %i'` (Linux) and
+  `stat -f '%z %i'` (macOS) both print. Before
   any record write that sets `notice_pending` or sets `inbox_size_seen` to `null`, `.fast` is
   emptied. It is written only after a record write that leaves `notice_pending` `null` and
   `inbox_size_seen` set. A crash between those two writes leaves an older, smaller value, which
@@ -498,6 +499,10 @@ The plugin's hooks and MCP server are children of `agy` and pass the parent chec
 started under `agy` does not, and nor does a command the agent runs in its shell, which resolves
 as an unanchored caller.
 
+**Designed, not built (Antigravity sessions, G13):** the launcher also sets `SPANREED_AGY_STAT`
+to `gnu` (Linux) or `bsd` (macOS). Only the PreInvocation shim reads it, to choose its `stat`
+form without forking; it carries no identity.
+
 **Designed, not built (adopting a running agent, A7 in `open-questions.md`):** a sleeper's runner also sets `SPANREED_AGENT_ID`, which outranks `SPANREED_AGENT_NAME`, so an adopted sleeper whose id is not `agent-<name>` comes back under its own id. It must be a legal unqualified id. For every other sleeper it equals `agent-<name>`, so nothing changes. It applies at **both** places that read the override: the minting rule above (`derive_agent_identity`), and precedence 1 of "Resolving" below (`session_agent_identity`), which returns on `SPANREED_AGENT_NAME` without consulting the minting rule. `architecture.md` ("Name and id come apart") lists every caller of each.
 
 v1 limitation: two Claude Code sessions started in the same cwd share an agent — fine for the typical one-session-per-repo workflow.
@@ -619,7 +624,7 @@ The `spanreed` CLI wraps the same operations for shell/script use and is what th
 | `spanreed sleeper create\|list\|wake\|sleep\|retire --host PEER ... [--timeout S]` | *Built (#86); not yet run between real hosts.* Run the operation on a conjoined peer, through this host's bridge to it. Arguments are sent as typed and validated again by the peer; `create --cwd` must be absolute or start with `~`. `--timeout` is at most 600 s and is also the request's lifetime: it is never sent or resent after it. Output is the peer's, each line prefixed `[PEER] `. Exit 0 ok; 1 it ran on the peer and failed; 2 nothing was run (no bridge, a bridge or peer too old, bad argument, timed out before sending, expired); 3 sent, outcome unknown; 4 refused by the peer. A reply this host cannot read is never exit 0. `attach --host` prints the ssh command to run instead (exit 2). The rest of the behaviour is in `architecture.md`, "The commands" |
 | `spanreed sleeper remote-access show\|on\|off` | *Built (#86).* One switch per machine, off by default: while on, every conjoined peer may manage this host's sleepers, which lets it **run commands as this user**: roughly the access ssh gives, but in both directions, and transitive, since conjoining with someone trusts their entire bus and network (see `architecture.md`, "What turning it on grants"). `on` refuses unless stdin is a TTY and this host's label is typed back, a guard against accidents, not against agents, since any process running as the user can write the `config.json` key itself. It records `PATH` for remote creates. Read per request |
 | `spanreed agy [--name N] [-- AGY_ARGS...]` | *Designed, not built (#140).* Run an interactive Antigravity CLI session on the bus. It checks `agy --version` against the tested list (an untested version gets a warning, never a refusal), registers `agent-<N>` (`--name` defaults to `agy-<basename of cwd>`; refused while a live row holds the id under another pid), writes a token and a session record under `agy/`, double-forks the waker, and `exec`s `agy` with `ANTIGRAVITY_SERVER_CSRF_TOKEN` and `SPANREED_AGY_SESSION` set. Arguments after `--` go to `agy` verbatim. The waker rings the session with a doorbell when mail arrives. See `architecture.md`, "Antigravity sessions" |
-| `spanreed agy --doctor [--pid P]` | *Designed, not built.* Run the version check, the plugin check and the behavioural probe against a throwaway `agy` started with no prompt (no model call), or against running session `P`. Prints each check with what it means |
+| `spanreed agy --doctor [--pid P]` | *Designed, not built.* Run the version check, the plugin check and the behavioural probe against a throwaway `agy` started with no prompt (no model call), or against running session `P`. Also runs the platform checks `ports`, `lock_table`, `liveness`, `hook_start` and `stat` (architecture.md, "Linux and macOS"), the validation path on macOS. Prints each check by name with pass or fail and what it means |
 | `spanreed agy-hook session-start\|stop\|pre-invocation` | *Designed, not built.* Plumbing for the spanreed plugin's `agy` hooks. Not for people |
 | `spanreed conjoin HOST` | Bridge this bus to a peer's over a persistent SSH pipe (`--serve` is the remote plumbing end) |
 

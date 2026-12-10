@@ -478,8 +478,10 @@ interactive model.
 
 The evidence is [findings.md, Test 15](findings.md#test-15-can-another-process-wake-an-antigravity-cli-session-2026-12-10).
 This section is the design. Questions G1 to G18 in
-[`open-questions.md`](open-questions.md#antigravity-sessions-designed-not-built) are the owner's to
-answer, and this section is written as if each recommendation there is taken.
+[`open-questions.md`](open-questions.md#antigravity-sessions-designed-not-built) are decided by the
+owner ([PR #147](https://github.com/Monkopedia/spanreed/pull/147), 2026-12-10), and this section
+follows those decisions. G13 was decided against its recommendation: macOS is in v1 (see "Linux
+and macOS"). G3 carries a condition: the acceptance tests under "Not verified yet".
 
 **This rests on undocumented internals of `agy`.** The token variable, the wake call and the way
 the port is found are not public interfaces, and an `agy` update can change any of them. The
@@ -500,7 +502,7 @@ spanreed agy [--name N] [-- AGY_ARGS...]
   └─ exec agy with ANTIGRAVITY_SERVER_CSRF_TOKEN and SPANREED_AGY_SESSION
 
 the waker (one per agy process, exits when agy does)
-  ├─ find the HTTP port: /proc/<pid> loopback listeners, the one that answers Heartbeat
+  ├─ find the HTTP port: agy's loopback listeners (/proc or lsof), the one that answers Heartbeat
   ├─ behavioural probe → wake on | on_untested | off, with the reason on the bus
   ├─ unread mail + conversation idle → SendAgentMessage(doorbell), retried with backoff
   └─ GetConversation runState → registry status
@@ -522,7 +524,8 @@ the spanreed plugin for agy (installed with `agy plugin install`)
 | `ANTIGRAVITY_CONVERSATION_ID` in a hook's environment | undocumented (the stdin field is documented) | measured |
 | `ANTIGRAVITY_SERVER_CSRF_TOKEN` | undocumented | measured (#140) |
 | `LanguageServerService/SendAgentMessage` | undocumented | measured (#140); prior art in the `telepathy` tool of ctoforaday/special-circumstances |
-| The HTTP port, from `/proc` | undocumented | measured |
+| The HTTP port, from `/proc` (Linux) | undocumented | measured |
+| The HTTP port, from `lsof` (macOS) | undocumented | not measured |
 | `presence/<conversation>.lock`, held by the process that has the conversation open | undocumented | measured |
 
 ### The launcher: `spanreed agy`
@@ -559,8 +562,7 @@ In order:
      a dead waker would stay a zombie, and a zombie passes `kill(pid, 0)` with its start time
      unchanged, so readers would go on showing the wake as working. After a double fork the
      waker is reparented to init, or to the nearest subreaper, either of which reaps it. As a
-     second guard, the liveness read also treats a pid whose `/proc/<pid>/stat` state is `Z` as
-     dead.
+     second guard, the liveness read also treats a zombie as dead (see "Linux and macOS").
    - **Ctrl-C must not reach it.** In its own session, the waker is outside the terminal's
      foreground process group, which is what Ctrl-C at the `agy` prompt signals.
 8. **`exec agy`** with `ANTIGRAVITY_SERVER_CSRF_TOKEN=<token>` and `SPANREED_AGY_SESSION=<pid>`
@@ -584,7 +586,8 @@ not put on the bus (see "The plugin").
 - **New on every launch**, 128 random bits, never reused.
 - **Passed to `agy` only in its environment**, never on its command line: any user can read a
   command line through `ps`, but `/proc/<pid>/environ` is readable only by the same user (mode
-  `0400`, measured).
+  `0400`, measured on Linux). On macOS, `ps` documents showing another process's environment
+  only to the same user or root; not measured.
 - **Stored in its own file**, `agy/<pid>.token`, mode `0600` inside the `0700` `agy/` directory,
   under the owner-only rule for everything in the state root (protocol.md, "Permissions"). It is
   kept out of the session record so that the record can be printed (`--doctor`, `list --json`)
@@ -602,18 +605,55 @@ not put on the bus (see "The plugin").
 The language server runs inside the `agy` process and listens on two random loopback ports (both
 measured). One speaks HTTPS and answers plain HTTP with 400. The other is the HTTP one we need.
 
-The waker finds them from `/proc`: the socket inodes in `/proc/<pid>/fd`, matched against the
-`LISTEN` rows of `/proc/<pid>/net/tcp` and `tcp6`. It sends Heartbeat with the token to each port.
+On Linux the waker finds them from `/proc`: the socket inodes in `/proc/<pid>/fd`, matched
+against the `LISTEN` rows of `/proc/<pid>/net/tcp` and `tcp6`. On macOS it uses `lsof` (see
+"Linux and macOS"; not measured). It sends Heartbeat with the token to each port.
 **Exactly one must answer 200.** If none does within 15 s, wake is off ("no port answered
 Heartbeat"). If more than one does, wake is off too, because it will not guess which port is the
 right one. The port goes into the session record.
 
-This needs `/proc`, and so do the presence-lock check and the waker's liveness read. Whether
-v1 is Linux-only is the owner's call (G13). As if the recommendation is taken: on a host without
-`/proc` (macOS), the waker sets wake off and says that `/proc` is missing, and the session is
-still on the bus, with the hook's notice. `agy` also logs the line "listening on random port at
+`agy` also logs the line "listening on random port at
 N for HTTP". `--doctor` reads it as a cross-check, but the waker does not use it, because reading
 it would mean overriding the user's `--log-file`.
+
+### Linux and macOS
+
+macOS is in v1 (G13, decided by the owner). Five mechanisms read `/proc` or use GNU `stat` on
+Linux. Each has a macOS form, **designed from documented macOS behaviour (`lsof`, `ps`, BSD
+`stat`, `sysctl`) and not measured**: the Mac in the fleet is a work machine that cannot run
+anything before release. So every macOS form **fails safe**. When one cannot give an answer, the
+result is wake `off` or a not-live state, with the failed check named, and never `on`. Mail is
+never lost: the hook still delivers it at the next turn. `spanreed agy --doctor` is how a
+person validates them on a Mac (below).
+
+| Check (as `--doctor` names it) | Linux (measured unless noted) | macOS (designed, not measured) | If it cannot answer |
+|---|---|---|---|
+| `ports` | `/proc/<pid>/fd` socket inodes against `/proc/<pid>/net/tcp`, `tcp6` | `lsof -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn`, keeping `127.0.0.1` and `[::1]` | no port: wake `off`, "port lookup failed: <reason>" |
+| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (not measured) | `lsof -F pfl <lock file>`, the `l` (lock) field for `agy`'s pid | wake `off`, "presence lock unreadable: <reason>"; the hooks fall back (below) |
+| `liveness` (alive, zombie, start time) | `kill(pid, 0)`; `/proc/<pid>/stat` state and field 22 | `kill(pid, 0)`; `ps -o stat=,lstart= -p <pid>`: a state starting with `Z` is a zombie, `lstart` is the start time (1 s) | the waker counts as dead: `waker_dead`, "waker liveness unreadable" |
+| `hook_start` (the hook's own start time, for its deadline) | `/proc/self/stat` field 22 | `sysctl` `kern.proc.pid.<pid>` through `ctypes` (`p_starttime`) | the deadline is 2.5 s from Python's start instead of 3 s from the process's |
+| `stat` (the shim's size and inode) | `stat -c '%s %i'` | `stat -f '%z %i'` | the shim `exec`s Python, which reads the inbox itself |
+
+- **The start times in the `agy` record** (`pid_start`, `waker_pid_start`) use the platform's
+  form, so a recycled pid reads as dead on both. The registry row keeps the bus-wide rule
+  (protocol.md, "Liveness"): its `pid_start` is `null` on macOS, with the bare pid check. The
+  `waker_dead` overlay reads the record's values.
+- **The shim does not fork to choose its `stat`.** The launcher sets `SPANREED_AGY_STAT=gnu` or
+  `bsd` in the environment, which hooks inherit (measured on Linux), and the shim branches on
+  it. Both forms print `<size> <inode>`, the format of `.fast`.
+- **When the lock table cannot be read, the hooks fall back to the conversation id.** Ignoring
+  every event, as the conversation rule otherwise would, would stop delivery entirely. So the
+  hook handles an event from the recorded conversation, and adopts a different one on
+  SessionStart (which fires after `/clear`, measured) or on Stop (the first a resumed
+  conversation fires). Wake is `off` in this case, so the waker sends no rings. The cost is the
+  case the lock rule exists for: a hidden turn in a cleared conversation, started by something
+  other than our waker (the agent's own token, say), could take a notice. Mail is not lost by
+  this, only possibly announced out of sight; it stays in the inbox for `recv_messages`.
+- **`lsof` costs a process.** On macOS the conversation rule runs it on every Python-path hook
+  event, inside the deadline. If it is too slow, the hook misses its deadline, and the mail
+  waits for the next call: a delay, never a false delivery.
+- **No `lsof`, or a platform that is neither Linux nor macOS**, reads as every check failing:
+  wake `off`, with the hooks' fallback.
 
 ### The plugin: hooks and the MCP server
 
@@ -684,7 +724,7 @@ no longer shows runs a whole turn in it, inside the same process, and the person
 (measured). That is the split brain of antigravity-cli#1792, caused by our own stale id. So the
 waker rings only the conversation that a hook last recorded. Before each ring, it checks that
 `agy` still holds that conversation's `presence/<conversation>.lock`. The check reads
-`/proc/locks` and never takes the lock itself. If the lock is not held, the ring is held back,
+the lock table (`lock_table` in "Linux and macOS") and never takes the lock itself. If the lock is not held, the ring is held back,
 and the bus says the conversation is no longer open in this `agy` (cleared or switched) and that
 mail waits for the next prompt.
 
@@ -738,7 +778,10 @@ change to any rule below must keep all three.
      higher `invocationNum`, or Stop with `NO_TOOL_CALL`). That event must also pass the
      conversation rule's lock check, which ignores any event from a conversation whose presence
      lock `agy` does not hold. So a hidden conversation (a cleared one, or one woken by a ring
-     that raced a `/clear`) can neither inject a notice nor commit one.
+     that raced a `/clear`) can neither inject a notice nor commit one. **Exception, stated:** where
+     the lock table cannot be read (a macOS form failing; see "Linux and macOS"), the hooks fall
+     back to the conversation id, and wake is `off`, so no ring of ours starts a hidden turn. A
+     hidden turn started some other way could then commit a notice.
    - **Every other event rolls the notice back or is ignored**, and neither moves the marker.
    - **A settlement is written before anything else can fail.** Step 4 writes the rollback or
      commit to the record at once, under the lock, whatever the deadline says. So a hook that
@@ -764,7 +807,7 @@ change to any rule below must keep all three.
    (c) `agy` dropped the cancelled call's `systemMessage`, so the model never saw it.
    Then that turn's `invocationNum` 1 commits it. (a) and (c) are item 4 of "Not verified yet",
    which also asks whether any hook field identifies the turn. (b) needs another writer to hold the lock for 2 s. The waker
-   never holds it across an HTTP call, a `/proc` scan or an inbox read (see "When the waker
+   never holds it across an HTTP call, a lock-table or port lookup, or an inbox read (see "When the waker
    rings"), so only a stopped or stuck hook does. The loss is the announcement only: the mail stays in the inbox,
    and `recv_messages` returns it.
 
@@ -828,8 +871,8 @@ error). So the hooks keep two values:
 
 **The PreInvocation hook, in order:**
 
-1. Set a deadline of 3 s from the **process's** start time (`/proc/self/stat`, field 22; the
-   shim `exec`s Python, so this is when the shim started). The `hooks.json` timeout is 5 s.
+1. Set a deadline of 3 s from the **process's** start time (`hook_start` in "Linux and macOS";
+   the shim `exec`s Python, so this is when the shim started). The `hooks.json` timeout is 5 s.
 2. Take `agy/<pid>.lock`, waiting at most 2 s. If it cannot, print `{}` and stop.
 3. Apply the conversation rule (below). If the event is ignored, first apply the
    **rollback-only path**: if the event's `conversationId` equals `notice_pending`'s and the
@@ -876,7 +919,7 @@ one:
   Ignoring it keeps the notice out of that turn and keeps its events from committing. The ring
   itself still reaches that hidden turn, with the doorbell's senders and ids but no body. That
   hidden model may act on it, for example by calling `recv_messages`, until its turn ends. The
-  window is the time between one `/proc/locks` read and one POST.
+  window is the time between one lock-table read and one POST.
 - **Nothing recorded yet** (`conversation_id` is `null`, on a fresh launch): adopted if `agy`
   holds the event's conversation lock, otherwise ignored. Whether that lock is taken before
   the first SessionStart and PreInvocation fire is not measured (item 5). If it is not, the
@@ -886,7 +929,8 @@ one:
   `/clear` and for `--conversation` at launch: the open conversation's lock is held, and `/clear`
   releases the old one. `/resume` inside the TUI is item 9 of "Not verified yet". The hook rolls back
   any pending notice, records the new conversation, and then handles the event as "same".
-- **Anything else** (the lock is not held, or both are held, or the locks cannot be read):
+- **The lock table cannot be read:** the fallback in "Linux and macOS".
+- **Anything else** (the lock is not held, or both are held):
   ignored. The event neither injects, nor commits, nor re-records, and its hook prints `{}`.
   The one thing it may do is step 3's rollback-only path, for an event from the pending
   notice's own conversation that would roll it back anyway.
@@ -959,7 +1003,7 @@ untested version never reads as tested. Each cycle, wake is the first of these t
 The record's `status` field is not written while wake is `blind`.
 
 **The record lock and the waker.** The waker takes `agy/<pid>.lock` only for a read-modify-write
-of the record, waiting at most 1 s. It never holds it across an HTTP call, a `/proc` scan or an
+of the record, waiting at most 1 s. It never holds it across an HTTP call, a lock-table or port lookup, or an
 inbox read. In a cycle where it cannot take the lock, it neither rings nor counts a ring. After 3
 such cycles it sets wake to `blind` with the note "record lock held". It writes that to the
 registry row only, since it cannot write the record. The record is brought up to date at the next
@@ -1129,7 +1173,21 @@ launch:
   on the port, and kills it. **This makes no model call.** The server is up before any prompt,
   and no conversation exists until one is sent (both measured). Each `agy` launch also runs its
   updater, and the doctor's output says so.
-- **`--doctor --pid P`** probes a running launched session through its record instead.
+- **The platform checks**, each by its name in "Linux and macOS", with pass or fail and the
+  command's output on a failure. None needs a model call:
+  - `ports`: the lookup on the throwaway server finds two loopback ports, and exactly one
+    answers Heartbeat.
+  - `lock_table`: a child process takes a `flock` on a temporary file; the reader must report it
+    held by that child's pid, and no longer held after the child releases it.
+  - `liveness`: a child is started and read (alive, start time); it exits unreaped, and the
+    reader must call it a zombie; then it is reaped.
+  - `hook_start`: the doctor reads its own start time and compares it with its clock.
+  - `stat`: the shim's `stat` form on a temporary file must print the size and inode Python
+    sees.
+- **`--doctor --pid P`** probes a running launched session through its record instead, and also
+  runs `lock_table` against that session's real presence lock.
+
+On a Mac, this is the validation path for G13: its output names the macOS form to fix.
 
 Each check prints pass or fail and what that means. A full wake test needs two model turns, one to
 create a conversation and one rung, so it is not part of v1's doctor (G11). CI cannot run any of
@@ -1176,7 +1234,7 @@ told the session cannot be woken until the peer updates.
 | `RUNNING` for 10 minutes with mail past the marker (G18) | `stalled`; the note gives the minutes | not rung; senders told not live; delivered at the turn's next model call |
 | the waker died, `agy` still running | `waker_dead`, overlaid on read (above), and so on peers too | shown at the next turn; restart with `spanreed agy` |
 | `agy` exited | the row is stale by pid; the waker deletes the record and token | as for any stopped session |
-| `/proc` missing (macOS; G13) | `off` | shown at the next turn |
+| a platform check cannot answer (see "Linux and macOS") | `off`, or `waker_dead` for liveness; the note names the check | shown at the next turn |
 
 The waker logs every ring, probe result and state change to `agy/<pid>.log`, never the token.
 Anything it did not expect is logged with its traceback, and the waker sets `off` and exits. `agy`
@@ -1189,7 +1247,7 @@ keeps running without the wake, and the bus says so.
   only thing that keeps another local user out. That is why it gets 128 bits, mode `0600`, no
   argv and no logging.
 - **A process running as the same user** can read the token from the file or from
-  `/proc/<agy pid>/environ`. The `0600` mode does not protect against it, and nothing could: the
+  the process's environment (`/proc/<agy pid>/environ`, or `ps eww` on macOS). The `0600` mode does not protect against it, and nothing could: the
   boundary is the uid, the same single-user boundary the bus rests on ("Trust model"). With the
   token and the port, such a process can do anything the server's API offers. It can start a turn
   in any of the user's conversations, including one that is not on screen, which then runs that
@@ -1236,7 +1294,7 @@ In the order to test them when this is built. The first is what the delivery des
    On a fresh launch, is the new conversation's presence lock already held when its first
    SessionStart and PreInvocation run? The conversation rule ignores any event it cannot place,
    so the risks are a skipped notice on the first turn or for a subagent, not a false delivery.
-   The test: a hook that logs `/proc/locks` for `agy`'s pid alongside its `conversationId`, run
+   The test: a hook that logs the lock table for `agy`'s pid alongside its `conversationId`, run
    on a fresh launch and while a subagent works.
 6. What `agy` does with hook output written after the hook's timeout, and how long step 8's
    record write takes under load. The design relies on the write finishing within the 2 s
@@ -1252,11 +1310,22 @@ In the order to test them when this is built. The first is what the delivery des
 11. Mid-turn delivery under `queuedMessages: send-immediately`.
 12. The presence lock while subagents run (the waker holds the ring when it finds more than one
     lock, or none).
-13. `/proc/locks` as the way to read the presence lock. The lock was measured with `flock -n`,
-    which takes the lock when it is free.
+13. `/proc/locks` as the way to read the presence lock on Linux. The lock was measured with
+    `flock -n`, which takes the lock when it is free.
 14. A Google-account login (OAuth). Only an API key was used (G5).
-15. macOS (G13).
+15. **Every macOS form in "Linux and macOS" (G13).** The test is to run
+    `spanreed agy --doctor`, then `spanreed agy --doctor --pid P` against a launched session,
+    on the Mac. Each platform check prints pass or fail by name. Not covered by the doctor:
+    whether another user can read `agy`'s environment through `ps`.
 16. Any `agy` version but 1.5.28.
+
+**Acceptance tests before merge.** The owner made G3 conditional on these. The implementation
+does not merge until both pass against a real `agy`:
+
+- **Mid-turn delivery:** mail sent while a turn runs (during a tool call) is announced by the
+  hook at that turn's next model call, and the marker commits.
+- **After-last-call delivery:** mail sent after the turn's last model call is delivered by a
+  ring once `runState` reads idle, and the turn that ring starts announces it.
 
 ## Sleepers: agents that sleep and wake on mail
 

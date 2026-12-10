@@ -329,10 +329,12 @@ Design in [`architecture.md`](architecture.md#antigravity-sessions), evidence in
 The request is #140: `agy` sessions on the bus, with a live wake of the idle TUI. One policy is
 already the owner's (2026-12-10, on #140): check the version and warn on every launch, and never
 pin `agy`. G1 to G5 are #140's five open questions. G6 to G11 came up while designing, G12 and G13 came up in review 6287561008, G14 in review 6288768200, G15 and G16 in review 6289079457,
-G17 in review 6289320224, and G18 in review 6289431882. **All are
-open.** Each has a recommendation, and the design is written as if each one is taken.
+G17 in review 6289320224, and G18 in review 6289431882. **G1 to G18 are decided** by the owner
+([PR #147, owner decisions, 2026-12-10](https://github.com/Monkopedia/spanreed/pull/147)). The recommendation was taken for every one except G13, which
+he decided the other way (macOS is in v1), and G3, which he took with a condition (an
+acceptance test). Each entry keeps its reasoning and alternatives as the record of the choice.
 
-- **G1. Full message or doorbell in `SendAgentMessage`'s `content`.** *Recommendation: a
+- **G1. Full message or doorbell in `SendAgentMessage`'s `content`.** *Decided (recommendation taken): a
   doorbell* naming each sender and `msg_id`, and telling the agent to call
   `recv_messages`. Why: the trust model already makes a wake signal a poke and a body data
   fetched through `recv_messages`. It keeps bus mail out of an undocumented channel. And `agy`
@@ -340,7 +342,7 @@ open.** Each has a recommendation, and the design is written as if each one is t
   would be a second copy of the mail outside the state root. The cost is one tool call per wake.
   Rule 7 is met by putting the senders and ids in the doorbell, which the person sees in the TUI.
 - **G2. Where the launcher records pid, port and token, and how a stale record is found.**
-  *Recommendation: `agy/<pid>.json`, with the token alone in `agy/<pid>.token` (`0600`), keyed by
+  *Decided (recommendation taken): `agy/<pid>.json`, with the token alone in `agy/<pid>.token` (`0600`), keyed by
   the `agy` pid. Stale by pid and start time, the test used everywhere else.* This departs from
   #140's sketch, which keyed the record by conversation. The conversation in one process changes
   with `/clear` and `/resume`, and none exists before the first prompt (measured). So it is a
@@ -350,15 +352,19 @@ open.** Each has a recommendation, and the design is written as if each one is t
   is one file fewer but makes the record unsafe to print.
 - **G3. Mail that arrives mid-turn.** Measured: with `queuedMessages` at its default (`queue`),
   a ring sent mid-turn was read at the running turn's next model call, and no extra turn
-  followed. *Recommendation: do not ring while `runState` is `RUNNING`. The PreInvocation hook
+  followed. *Decided (recommendation taken): do not ring while `runState` is `RUNNING`. The PreInvocation hook
   delivers mid-turn mail at the next model call, and the waker rings once the conversation is
   idle with mail still undelivered. Never change the person's `queuedMessages`.* That keeps the
   undocumented call to the one case only it can handle, an idle session. A ring that slips into
   a running turn because `runState` is up to 2 s stale is harmless, because the measured
-  behaviour reads it within the turn.
+  behaviour reads it within the turn. **Condition (owner):** before the implementation merges,
+  an acceptance test against a real `agy` must show both cases: mail that arrives mid-turn is
+  delivered at that turn's next model call, and mail that arrives after the turn's last model
+  call is delivered by a wake once the session is idle. It is listed in `architecture.md`,
+  "Acceptance tests before merge".
 - **G4. Registration, given that SessionStart fires only on the first prompt** (measured,
   confirming antigravity-cli#1303) **and not at all for a resumed conversation** (measured).
-  *Recommendation:* (a) the launcher writes the registry row at launch, so the session is on the
+  *Decided (recommendation taken):* (a) the launcher writes the registry row at launch, so the session is on the
   bus at once; (b) SessionStart and Stop record the conversation id, Stop covering a resumed
   conversation at the end of its first turn; (c) before each ring, check that `agy` still holds
   the conversation's presence lock, so a ring never goes to a cleared conversation, where it
@@ -367,20 +373,20 @@ open.** Each has a recommendation, and the design is written as if each one is t
   (d), starting a conversation at launch with `agy -i`, costs a model turn on every launch.
   (c) adds one more undocumented internal. Without it, the split brain this design exists to
   avoid comes back through our own stale id.
-- **G5. Google-account (OAuth) login.** Only an API key was tested. *Recommendation: do not gate
+- **G5. Google-account (OAuth) login.** Only an API key was tested. *Decided (recommendation taken): do not gate
   on the auth mode, and list OAuth as not verified.* Spanreed never touches the credential: the
   launcher passes the environment through unchanged. The probe runs whatever the login is, so if
   OAuth changes how the server treats our token, that shows up as `wake: off` with the failed
   check named, not as a silent failure. Alternative: test OAuth before building, which costs a
   Google-account sign-in on a test machine, and settles whether the token variable behaves the
   same under it.
-- **G6. Who rings.** *Recommendation: a waker on the receiving side,* forked by the launcher, one
+- **G6. Who rings.** *Decided (recommendation taken): a waker on the receiving side,* forked by the launcher, one
   per `agy` process, tailing that agent's inbox like Claude's Monitor. The alternative is for
   every sender to ring: the MCP `send_message`, the CLI `send`, and the `conjoin` bridge writing
   mirrored mail. That spreads the undocumented call and the token to every writer, and needs
   each to read another session's token. A waker on the receiving side gets mail from `conjoin`
   with no change, because the bridge already writes into the inbox.
-- **G7. What counts as delivered.** *Recommendation: only the hooks.* The PreInvocation hook
+- **G7. What counts as delivered.** *Decided (recommendation taken): only the hooks.* The PreInvocation hook
   injects the senders and `msg_id`s of undelivered mail into a model call, and the marker moves
   once that call is known to have run (G15). The ring only wakes an idle conversation so that
   the hook can run, and it is retried with backoff (G14). The alternative, from earlier revisions
@@ -396,7 +402,7 @@ open.** Each has a recommendation, and the design is written as if each one is t
   waits on a peer. The notice tells the agent to skip ids it has already read. The alternative,
   making the MCP tools a second writer of the marker, removes the duplicate but brings back two
   writers, which is what made the earlier version hard to reason about.
-- **G8. The agent's id.** *Recommendation: `agent-<N>`, where `--name N` defaults to
+- **G8. The agent's id.** *Decided (recommendation taken): `agent-<N>`, where `--name N` defaults to
   `agy-<basename of cwd>`. Refuse while a live row holds it under another pid* (the Codex
   worker's rule). The cwd-derived `agent-<hash>` is a Claude session's id in the same directory,
   and an `agy` agent and a Claude agent sharing one inbox would each take the other's mail. Same
@@ -404,7 +410,7 @@ open.** Each has a recommendation, and the design is written as if each one is t
   launch is refused with the first one's pid. Alternatives: require `--name`, as a Codex worker
   does, which is explicit but adds a step to every launch; or hash the cwd into a separate
   namespace (`agent-agy-<hash>`), which never collides but gives peers an unreadable address.
-- **G9. How the hook and the MCP server are installed.** *Recommendation: a native `agy` plugin
+- **G9. How the hook and the MCP server are installed.** *Decided (recommendation taken): a native `agy` plugin
   in this repository (`plugins/spanreed-agy/`), installed with `agy plugin install <dir>`*,
   rather than edits to the person's `~/.gemini/config/hooks.json` and `mcp_config.json`. The
   plugin format is documented, `agy plugin install` exists, and the plugin can be uninstalled
@@ -413,14 +419,14 @@ open.** Each has a recommendation, and the design is written as if each one is t
   was not.
 - **G10. The behavioural probe.** #140 specifies a `SendAgentMessage` to a conversation that does
   not exist, expecting the measured error. Measured since: that call returns 200 `{}`, the same as
-  a success, and creates a directory for that id under `brain/`. *Recommendation: replace it with
+  a success, and creates a directory for that id under `brain/`. *Decided (recommendation taken): replace it with
   validation probes that have no side effect* (architecture.md, "Version policy"): Heartbeat
   with and without the token, `SendAgentMessage` `{}`, a wrongly typed value in each of the four
   fields, and `GetConversation` with a random id. Delivery itself is judged by G7, never by the
   probe. The field checks matter because the server drops unknown fields silently
   (measured), so a renamed field would otherwise send an empty message with no error. This
   changes how a policy the owner set is carried out, not the policy itself.
-- **G11. What `--doctor` runs by default.** *Recommendation: no model call.* It starts a
+- **G11. What `--doctor` runs by default.** *Decided (recommendation taken): no model call.* It starts a
   throwaway `agy` under a pseudo-terminal with no prompt, probes it and kills it. That works
   because the server is up before any prompt (measured). A full wake test needs two model turns
   (one to make a conversation, one rung), and is left out of v1. If the owner wants it, it would
@@ -429,7 +435,7 @@ open.** Each has a recommendation, and the design is written as if each one is t
   `SPANREED_AGENT_NAME`, is inherited by everything under `agy`, including a `claude` the agent
   starts from its shell. That `claude`'s `session-start` would mint the same id and, because it
   upserts unconditionally (#123), take over the `agy` session's row under its own pid.
-  *Recommendation: the launcher sets only `SPANREED_AGY_SESSION=<agy pid>`, honoured only when
+  *Decided (recommendation taken): the launcher sets only `SPANREED_AGY_SESSION=<agy pid>`, honoured only when
   that pid is the caller's parent and has a live session record, and the id comes from the
   record.* The hooks and the MCP server are `agy`'s children (measured for hooks and for a stub
   MCP server), so they pass. A nested `claude` does not. The cost is that a `spanreed` command
@@ -438,17 +444,19 @@ open.** Each has a recommendation, and the design is written as if each one is t
   `SPANREED_AGENT_NAME` and make `session-start` refuse an id a live row holds under another pid.
   That is #123's question, and it would change Claude sessions too, so it is not recommended
   here.
-- **G13. Linux only for v1?** Finding the port, the presence-lock check and the waker's zombie
-  check all read `/proc`. *Recommendation: Linux only for v1.* On a host without `/proc`, the
-  session still joins the bus, with wake `off`, the reason "no /proc" shown, and the next-turn
-  notice still working. Neither `agy` nor any of these mechanisms has been tried on macOS, so
-  porting them (with `lsof` for the port, for instance) would be designed blind. The owner's
-  fleet includes a Mac, so this is his call, not an assumption the design should make.
+- **G13. Linux only for v1?** Finding the port, the presence-lock check, the waker's zombie
+  check and the hook's start time all read `/proc`, and the shim uses GNU `stat`. The
+  recommendation was Linux only for v1. **Decided the other way: macOS is in v1.** The `/proc`
+  parts are redesigned with macOS equivalents (`architecture.md`, "Linux and macOS"). The Mac in
+  the fleet cannot run anything before release, so the macOS forms are designed from documented
+  behaviour, marked not measured, and each fails safe: wake `off` or not live with the check
+  named, never `on`, and the hook still delivers at the next turn. `spanreed agy --doctor` is the
+  validation path: run on a Mac, it reports each platform check by name.
 - **G14. Rings that do not deliver: the retry schedule, and what ends `off`.** While mail is
   past the marker and the conversation is idle, the waker rings again after 15 s, 60 s and
   240 s. After 3 rings in a row with no delivery, whatever each answered (a non-200, or a 200
   that started no turn), `wake` becomes `off`. A server that accepts rings and drops them
-  therefore turns the wake off too, instead of leaving senders told "live". *Recommendation:
+  therefore turns the wake off too, instead of leaving senders told "live". *Decided (recommendation taken):
   those numbers, and `off` lasts until `spanreed agy` is run again,* with the note saying so.
   Mail is still delivered by the hook at the next turn, whatever starts it. The behavioural
   probe cannot tell whether rings are being dropped, so re-probing would not be evidence that
@@ -461,7 +469,7 @@ open.** Each has a recommendation, and the design is written as if each one is t
   reason above.)
 - **G15. When a notice counts as delivered.** A notice is injected before the model call that
   carries it. That call may never run (the person cancels it) or may fail (quota, a 429, a server
-  error). *Recommendation: commit the marker only once the call is known to have run.* That is
+  error). *Decided (recommendation taken): commit the marker only once the call is known to have run.* That is
   when the next PreInvocation in the same turn arrives, or Stop with `NO_TOOL_CALL`. Roll it back
   on any other Stop, or on a new turn's `invocationNum` 0, and announce again
   (architecture.md, "Delivery"). The cost is a pending state and a duplicate notice when a
@@ -475,8 +483,8 @@ open.** Each has a recommendation, and the design is written as if each one is t
   is recorded as pending, so a hook cut off in between costs only a duplicate.
 - **G16. The hook's cost on every model call.** The hook is a Python process, about 105 ms each
   (measured by #147's reviewer, `spanreed --help`, 5 runs), so about 0.8 s per turn at the 8 model
-  calls Test 15 measured in one turn. *Recommendation: a POSIX `sh` shim as the hook command.*
-  It compares the inbox's size and inode (`stat -c '%s %i'`; GNU, and Linux is G13's scope)
+  calls Test 15 measured in one turn. *Decided (recommendation taken): a POSIX `sh` shim as the hook command.*
+  It compares the inbox's size and inode (`stat -c '%s %i'` on Linux, `stat -f '%z %i'` on macOS; G13)
   with a one-line `agy/<pid>.fast`. `.fast` holds the record's `inbox_size_seen` (the offset the
   hook read up to, plus the inode) while no notice is pending, and is empty otherwise. After a
   crash it may hold an older value, which an append-only file never matches again. It is emptied before any record write that sets a pending
@@ -489,7 +497,7 @@ open.** Each has a recommendation, and the design is written as if each one is t
   or less.
 - **G17. What wake reports when the status cannot be read.** If `GetConversation` fails, times
   out or returns an unknown `runState`, the waker cannot tell idle from running.
-  *Recommendation: a `blind` state.* The session is not reported live, the waker rings without
+  *Decided (recommendation taken): a `blind` state.* The session is not reported live, the waker rings without
   the idle check, and only failed rings (a non-200 or a timeout) count toward the limit of 3.
   Why: a ring that got 200 cannot be told apart from a long turn, so counting it would turn
   wake `off`, until a restart, during any tool call over about 315 s. And reporting `on` while
@@ -501,7 +509,7 @@ open.** Each has a recommendation, and the design is written as if each one is t
 - **G18. Mail held behind a long `RUNNING`.** While `runState` reads `RUNNING`, the waker does
   not ring (G3), and mail waits for the turn's next model call. If the turn is a permission
   prompt the person walked away from, or a stuck `RUN_STATE_CANCELLING`, that can be
-  indefinite. *Recommendation: after 10 minutes of `RUNNING` with mail waiting, wake is
+  indefinite. *Decided (recommendation taken): after 10 minutes of `RUNNING` with mail waiting, wake is
   `stalled`, which is not live.* The note gives the minutes. The waker still does not ring, and
   wake returns to the live value when a hook commits or `runState` leaves `RUNNING`. Why:
   senders should not be told "live" for a session that has held their mail for minutes.
