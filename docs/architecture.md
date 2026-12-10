@@ -628,8 +628,8 @@ person validates them on a Mac (below).
 
 | Check (as `--doctor` names it) | Linux (measured unless noted) | macOS (designed, not measured) | If it cannot answer |
 |---|---|---|---|
-| `ports` | `/proc/<pid>/fd` socket inodes against `/proc/<pid>/net/tcp`, `tcp6` | `lsof -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn`, keeping `127.0.0.1` and `[::1]` | no port: wake `off`, "port lookup failed: <reason>" |
-| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (not measured) | `lsof -F pfl <lock file>`, the `l` (lock) field for `agy`'s pid | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later: a hook ignores that event; the waker sets `blind`, "presence lock unreadable", for that cycle and does not ring |
+| `ports` | `/proc/<pid>/fd` socket inodes against `/proc/<pid>/net/tcp`, `tcp6` | `lsof -b -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn` (3 s timeout, child killed), keeping `127.0.0.1` and `[::1]` | no port: wake `off`, "port lookup failed: <reason>" |
+| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (not measured) | `lsof -b -F pfl <lock file>` (3 s timeout in the waker, the deadline's remainder in a hook; child killed), the `l` (lock) field for `agy`'s pid | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later: a hook ignores that event; the waker sets `blind`, "presence lock unreadable", for that cycle and does not ring |
 | `liveness` (alive, zombie, start time) | `kill(pid, 0)`; `/proc/<pid>/stat` state and field 22 (clock ticks since boot) | `kill(pid, 0)`; `sysctl` `kern.proc.pid.<pid>` through `ctypes`: `p_stat` (`SZOMB` is a zombie) and `p_starttime` (microseconds since the epoch) | see "Liveness that cannot answer" below; never a deletion |
 | `hook_start` (the hook's own start time, for its deadline) | `/proc/self/stat` field 22 | the same `sysctl` read, on its own pid | the deadline is 2.5 s from Python's start instead of 3 s from the process's |
 | `stat` (the shim's size and inode) | `stat -c '%s %i'` | `stat -f '%z %i'` | the shim `exec`s Python, which reads the inbox itself |
@@ -805,8 +805,9 @@ change to any rule below must keep all three.
    - **A pending notice is recorded only after its output was printed and flushed**, and only if
      the hook's deadline, measured from the process's own start, still has time left both before
      the print and just before the record write (steps 6 and 8). So a notice is not recorded when
-     `agy`'s 5 s timeout could already have dropped its output. One window is left: a record
-     write that alone takes more than about 2 s (item 6 of "Not verified yet").
+     `agy`'s 5 s timeout could already have dropped its output. A 4.5 s hard limit ends the
+     hook before that timeout, and a write it interrupts is never renamed into place. One window
+     is left: a write the kernel will not interrupt (item 6 of "Not verified yet").
    - **The notice carries the conversation id it was injected into.** It is committed only by a
      later event from that same conversation that shows the call ran (a PreInvocation with a
      higher `invocationNum`, or Stop with `NO_TOOL_CALL`). That event must also pass the
@@ -851,11 +852,27 @@ change to any rule below must keep all three.
    (item 1), and how `agy` numbers a retried call (item 4).
 2. **Undelivered mail never sits under `wake: on` past the ring limit while the recorded
    conversation is idle.** Paths:
-   - **Every waker step is bounded.** Every 2 s the waker reads the status and the inbox. Each
-     HTTP call it makes has a 3 s timeout. It waits at most 1 s for `agy/<pid>.lock`. A miss
-     skips that cycle, and 3 misses in a row make wake `blind` with the note "record lock
-     held". That covers a hook stopped with the lock held, as with Ctrl-Z on `agy`. So the
-     waker never blocks for long while alive. A dead waker reads `waker_dead`.
+   - **Every waker step is bounded, and a step that times out is a failed read** (so `blind`,
+     with the read named; at launch, `off`). The bounds:
+     - **HTTP** (`GetConversation`, the ring, the probe's calls): 3 s each, at most 2 per cycle.
+     - **Subprocesses** (macOS `lsof` for `ports` and `lock_table`, and any other the waker
+       runs): 3 s each, at most 1 per cycle after launch. On timeout the child is killed
+       (`SIGKILL`) and reaped. `lsof` runs with `-b`, so it avoids the kernel calls that can
+       block on an unresponsive mount.
+     - **The record lock** (`agy/<pid>.lock`): a 1 s wait. A miss skips the cycle; 3 misses in a
+       row make wake `blind`, "record lock held". That covers a hook stopped with the lock held,
+       as with Ctrl-Z on `agy`.
+     - **In-process reads and writes** (`/proc` files, the `sysctl` call, the inbox, the record,
+       the token file, the registry row): local files and kernel calls with no timeout of their
+       own. They share a 2 s budget per cycle, enforced by the watchdog below.
+     - **Per cycle, in total: 12 s** (1 s lock, 2 × 3 s HTTP, 3 s subprocess, 2 s in-process),
+       then the 2 s sleep, so a cycle starts at least every 14 s.
+     - **The watchdog.** A thread in the waker checks every second how long the current cycle
+       has run. Past 15 s, which only a hung in-process read can cause, it ends the waker
+       process at once (`os._exit`), with no I/O first, since the I/O may be what hangs. Readers
+       then overlay `waker_dead`, which is not live, and the note says "restart with `spanreed
+       agy`". So no hang, of any kind, can leave wake `on` for more than 15 s.
+     A dead waker reads `waker_dead`.
    - **Status readable and idle:** it rings unless the backoff forbids, and every ring counts.
      The count goes back to 0 only when a hook commits, or when nothing at all is past the marker
      and nothing is pending, so mail that is still undelivered cannot reset it. After 3 rings
@@ -915,8 +932,16 @@ error). So the hooks keep two values:
 
 1. Set a deadline of 3 s from the **process's** start time (`hook_start` in "Linux and macOS";
    the shim `exec`s Python, so this is when the shim started). The `hooks.json` timeout is 5 s.
-2. Take `agy/<pid>.lock`, waiting at most 2 s. If it cannot, print `{}` and stop.
-3. Apply the conversation rule (below). If the event is ignored, first apply the
+   Also arm a **hard limit** at 4.5 s from the process's start (`setitimer`). When it fires, the
+   hook exits at once: it prints `{}` first only if it has printed nothing yet. Every later step
+   is bounded by it, including the in-process reads and writes, which have no timeout of their
+   own. A record write it interrupts is never renamed into place, so the record stays as it
+   was.
+2. Take `agy/<pid>.lock`, waiting at most 2 s or until the deadline, whichever is sooner. If it
+   cannot, print `{}` and stop.
+3. Apply the conversation rule (below). On macOS its `lsof` runs with `-b` and a timeout of
+   whatever is left of the deadline; on timeout the child is killed and the read has failed, so
+   the event is ignored. If the event is ignored, first apply the
    **rollback-only path**: if the event's `conversationId` equals `notice_pending`'s and the
    event is a PreInvocation with `invocationNum` 0 or a Stop with any reason but
    `NO_TOOL_CALL`, roll the notice back and write the record. A rollback is always safe (at
@@ -935,9 +960,19 @@ error). So the hooks keep two values:
 
 A crash or kill between steps 7 and 8 leaves the notice unrecorded, so it is announced again:
 a duplicate, never a loss. The output is complete before the record claims it, and the deadline
-check in step 8 stops a late hook from recording. What is left is a step 8 that starts in time
-and alone takes more than about 2 s. It then finishes after `agy`'s 5 s timeout, which may
-already have dropped the output (item 6 of "Not verified yet").
+check in step 8 stops a late hook from recording. A step 8 that starts in time but runs past
+the hard limit is killed before its rename, so it records nothing: a duplicate. Since the hook
+always ends by 4.5 s, its output is never cut off by `agy`'s 5 s timeout. What is left is a
+write the kernel does not let a signal interrupt, such as one blocked in the disk driver (item
+6 of "Not verified yet").
+
+**SessionStart and Stop** follow the same rules: the 3 s deadline, the 4.5 s hard limit, the
+lock wait bounded by both, and `lsof` with `-b` and the deadline's remainder. Their writes
+(the conversation, a settlement) are made before the deadline is checked, as in step 4.
+
+**The shim's bound.** The shim runs one `stat` on a local file and one `read` of `.fast`, with no
+timeout of its own. If either hangs, `agy`'s 5 s hook timeout ends it, and `agy` fails open:
+the event gets no notice, which is a delay, not a false delivery.
 
 **Settling**, for events from the recorded conversation:
 
@@ -1048,8 +1083,8 @@ untested version never reads as tested. Each cycle, wake is the first of these t
    `RUNNING` clock restarts at the next successful read.
 7. Otherwise, the live value. **The live value needs every read of the cycle to have
    answered.** No check that fails is allowed to hold back a ring while wake stays live; the
-   one tolerance is a record-lock miss, which skips at most 2 cycles (about 6 s) before step 5
-   applies.
+   one tolerance is a record-lock miss: 2 skipped cycles, then step 5 applies in the third.
+   Worst case, with every bound in invariant 2 used, that is 2 × 14 s = 28 s.
 
 The record's `status` field is not written while wake is `blind`. **Only a `blind` caused by the
 status alone rings** (without the idle check, below). For every other cause, the waker does not
@@ -1354,11 +1389,11 @@ In the order to test them when this is built. The first is what the delivery des
    so the risks are a skipped notice on the first turn or for a subagent, not a false delivery.
    The test: a hook that logs the lock table for `agy`'s pid alongside its `conversationId`, run
    on a fresh launch and while a subagent works.
-6. What `agy` does with hook output written after the hook's timeout, and how long step 8's
-   record write takes under load. The design relies on the write finishing within the 2 s
-   between its deadline and `agy`'s timeout. The test: a hook that sleeps past 5 s after
-   printing, then a check of whether the notice reached the call; and the record write timed on
-   a loaded host.
+6. What `agy` does with hook output written after the hook's timeout, and whether the hard
+   limit (4.5 s, `setitimer`) ends a hook blocked in a record write. The design relies on the
+   hook always ending before `agy`'s 5 s timeout. The test: a hook that sleeps past 5 s after
+   printing, then a check of whether the notice reached the call; and a hook whose record write
+   is made to block (a FIFO in place of the temporary file), checking that it exits at 4.5 s.
 7. The hook's real cost per model call, with the shim (G16) and without it.
 8. Whether a plugin installed globally with `agy plugin install` loads its hooks and MCP server
    the way the workspace plugin measured here did.

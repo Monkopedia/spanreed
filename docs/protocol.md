@@ -353,7 +353,9 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
 - **Every write to this record**, by any writer, is a read-modify-write of the whole record under
   `agy/<pid>.lock`, then an atomic rename. The hooks wait at most 2 s for the lock, then output
   `{}` and change nothing. The waker waits at most 1 s and skips that cycle. After 3 misses in a
-  row it sets `wake` to `blind`.
+  row it sets `wake` to `blind`. A hook never runs past 4.5 s from its start, and the waker
+  never runs a cycle past 15 s; both bounds, and what happens at each, are in
+  `architecture.md` ("Invariants", 2, and "Committing a notice").
 - `wake` is chosen each cycle by the order in `architecture.md` ("How wake is chosen"). Every
   return to a live state is derived from `version_tested` and `probe`, which do not change
   within a process, so no earlier state is stored. `off` is terminal for the process.
