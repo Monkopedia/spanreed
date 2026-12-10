@@ -469,6 +469,59 @@ class TestOnTheTarget:
             _wait(lambda: len(peer.frames("sleeper-op-result")) == 2)
             assert peer.frames("sleeper-op-result")[1] == result
 
+    def test_a_received_line_that_fails_once_is_answered_and_so_is_the_resend(
+        self, store: StateStore, tools: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 6284605137's probe: the ``received`` line fails once, then the disk recovers.
+
+        Before, the record stayed ``queued`` with no worker, nothing was sent,
+        and the resend sat on the watch for the life of the process.
+        """
+        store.set_sleeper_remote_access(tools)
+        text = f"OSError: [Errno {errno.ENOSPC}] {os.strerror(errno.ENOSPC)}"
+        real_log = Target._log  # pyright: ignore[reportPrivateUsage]
+        failed: list[bool] = []
+
+        def received_fails_once(self: Target, event: str, **fields: object) -> None:
+            if event == "received" and not failed:
+                failed.append(True)
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            real_log(self, event, **fields)
+
+        monkeypatch.setattr(Target, "_log", received_fails_once)
+        sent = op_frame("list")
+        with fake_peer(store) as peer:
+            peer.send(sent)
+            _wait(lambda: len(peer.frames("sleeper-op-result")) == 1)
+            (result,) = peer.frames("sleeper-op-result")
+            assert (result["outcome"], result["exit"]) == ("failed", 1)
+            assert text in result["stderr"]
+            link = store.read_peer_link("adolin")
+            assert link is not None and link.note is not None
+            assert text in link.note and "version skew" not in link.note
+            peer.send(sent)
+            _wait(lambda: len(peer.frames("sleeper-op-result")) == 2)
+            assert peer.frames("sleeper-op-result")[1] == result
+
+    def test_a_sleeper_op_the_reader_cannot_handle_is_not_blamed_on_version_skew(
+        self, store: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The reader's catch-all names a fault on this host for a sleeper frame."""
+
+        def broken(*_a: object, **_k: object) -> None:
+            raise RuntimeError("a bug")
+
+        monkeypatch.setattr(Target, "receive", broken)
+        with fake_peer(store) as peer:
+            peer.send(op_frame("list"))
+            _wait(lambda: (getattr(store.read_peer_link("adolin"), "note", None) or "") != "")
+            link = store.read_peer_link("adolin")
+        assert link is not None and link.note is not None
+        note = link.note
+        assert "RuntimeError: a bug" in note
+        assert "fault on this host" in note and "version skew" not in note
+        assert "outcome unknown" in note
+
     def test_a_stopping_bridge_lets_the_operation_in_flight_finish(
         self, store: StateStore, tools: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:

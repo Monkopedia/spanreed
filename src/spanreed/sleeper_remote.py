@@ -205,47 +205,66 @@ class Target:
         new; then the switch; then the expiry; then a new record. Wherever a
         request could start running, the switch is checked first
         (open-questions.md, #86).
+
+        A fault on the way (the record or the audit log failing to read or
+        write) is answered through :meth:`fault`, like one in :meth:`run`, so
+        this never raises for one (owner, 2026-12-10, #132).
         """
         now = self._clock()
         request_id = frame.get("request_id")
         if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
-            self._log(
-                "invalid",
-                request_id=request_id,
-                op=frame.get("op"),
-                reason="request_id is not 32 lowercase hex characters",
+            note = (
+                f"a sleeper-op frame from the peer had an invalid request_id "
+                f"{str(request_id)[:80]!r} (it must be 32 lowercase hex characters) and "
+                f"was dropped unanswered, since there is no safe name to answer under. "
+                f"The requester's CLI will time out with 'not answered'."
             )
-            return Receipt(
-                "drop",
-                note=(
-                    f"a sleeper-op frame from the peer had an invalid request_id "
-                    f"{str(request_id)[:80]!r} (it must be 32 lowercase hex characters) and "
-                    f"was dropped unanswered, since there is no safe name to answer under. "
-                    f"The requester's CLI will time out with 'not answered'."
-                ),
-            )
+            try:
+                self._log(
+                    "invalid",
+                    request_id=request_id,
+                    op=frame.get("op"),
+                    reason="request_id is not 32 lowercase hex characters",
+                )
+            except Exception as exc:
+                note += f" Its audit line could not be written ({type(exc).__name__}: {exc})."
+            return Receipt("drop", note=note)
         remembered = self._unrecorded(request_id)
         if remembered is not None:
             # Ahead of the record, which says ``queued`` or ``running`` here or
             # cannot be read: like the record, it decides whatever the frame says.
-            self._log(
-                "duplicate",
-                request_id=request_id,
-                op=frame.get("op"),
-                outcome=remembered.get("outcome"),
-            )
+            with contextlib.suppress(Exception):  # the answer is in memory; the line is extra
+                self._log(
+                    "duplicate",
+                    request_id=request_id,
+                    op=frame.get("op"),
+                    outcome=remembered.get("outcome"),
+                )
             return Receipt("reply", request_id, remembered)
+        created: list[bool] = []
         try:
-            op, expires_at = _parse(frame, now)
-        except _Invalid as exc:
-            result = self._result(request_id, "invalid", stderr=f"invalid: {exc}")
-            self._log_once("invalid", frame, result)
+            try:
+                op, expires_at = _parse(frame, now)
+            except _Invalid as exc:
+                result = self._result(request_id, "invalid", stderr=f"invalid: {exc}")
+                self._log_once("invalid", frame, result)
+                return Receipt("reply", request_id, result)
+            with self._lock():
+                return self._receive_locked(request_id, frame, op, expires_at, now, created)
+        except Exception as exc:  # a fault here answers `failed` too (owner, 2026-12-10)
+            result = self.fault(request_id, exc, frame=frame, ours=bool(created))
+            if result is None:
+                return Receipt("wait", request_id)
             return Receipt("reply", request_id, result)
-        with self._lock():
-            return self._receive_locked(request_id, frame, op, expires_at, now)
 
     def _receive_locked(
-        self, request_id: str, frame: dict[str, Any], op: str, expires_at: datetime, now: datetime
+        self,
+        request_id: str,
+        frame: dict[str, Any],
+        op: str,
+        expires_at: datetime,
+        now: datetime,
+        created: list[bool],
     ) -> Receipt:
         """:meth:`receive` from the record lookup on, under :meth:`_lock`.
 
@@ -271,6 +290,7 @@ class Target:
             record = self._read(request_id)
             assert record is not None
             return self._decide(request_id, record)
+        created.append(True)  # a fault from here on leaves this call's own record queued
         self._log(
             "received",
             request_id=request_id,
@@ -329,11 +349,16 @@ class Target:
     def result_if_done(self, request_id: str) -> dict[str, Any] | None:
         """The stored result, once the record is ``done``; for a ``wait`` receipt.
 
-        A fault's ``failed`` answer that could not be stored counts as stored."""
+        A fault's ``failed`` answer that could not be stored counts as stored. A
+        fault reading the record is answered through :meth:`fault`, which leaves
+        a request a live process holds to that process."""
         remembered = self._unrecorded(request_id)
         if remembered is not None:
             return remembered
-        record = self._read(request_id)
+        try:
+            record = self._read(request_id)
+        except Exception as exc:
+            return self.fault(request_id, exc, ours=False)
         return record.result if record is not None and record.state == "done" else None
 
     # --- the worker's half ---
@@ -386,21 +411,38 @@ class Target:
             self._finish(request_id, record, result, "done")
         return result
 
-    def fault(self, request_id: str, exc: Exception) -> dict[str, Any]:
-        """Answer a request :meth:`run` raised on: ``failed``, with the exception text.
+    def fault(
+        self,
+        request_id: str,
+        exc: Exception,
+        *,
+        frame: dict[str, Any] | None = None,
+        ours: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """Answer a request a fault hit here: ``failed``, with the exception text.
 
-        The owner's decision of 2026-12-10 (#132). Never ``None``: that means
-        another process holds the request, and this one does, so the request
-        would wait for an answer nothing will write.
+        The owner's decisions of 2026-12-10 (#132): any fault on the target,
+        receiving a request or running it, answers ``failed``; it goes on the
+        peer record; and resends get the same answer, from memory when the
+        record cannot be written.
 
-        The record says how far it got: ``queued`` was not run, ``running`` was
-        started. It is then finished as ``failed`` if it can be written. A record
-        already ``done`` stored its result before the fault (which was in the
-        audit line), and every resend is answered with that result, so this
-        answer is the same. The fault goes on the peer record either way, and in
-        a ``fault`` audit line if the log can be written. A record that cannot be
-        updated leaves the answer in memory for this bridge process, and every
-        resend it receives gets it (owner, 2026-12-10). Never raises.
+        The record says how far it got: none or ``queued`` was not run,
+        ``running`` was started. It is then finished as ``failed`` (created, if
+        there is none and ``frame`` is given), if it can be written. Two records
+        keep their own answer, as the idempotency rules say for any resend:
+
+        - one already ``done``, which stored its result before the fault (the
+          fault was in its audit line): that result is the answer;
+        - one ``queued`` or ``running`` in a live bridge process that is not
+          this call's (``ours``): that process answers, and this returns
+          ``None``. ``ours`` is whether this call holds the record: ``None``
+          (from :meth:`run`) means "if it is under this process", ``True``
+          (from :meth:`receive`) that the record was just created by it.
+
+        The fault goes on the peer record either way, and in a ``fault`` audit
+        line if the log can be written. A record that cannot be updated leaves
+        the answer in memory for this bridge process, and every resend it
+        receives gets it. Never raises.
         """
         error = f"{type(exc).__name__}: {exc}"
         check = f"Check `spanreed sleeper list --host {self.self_host}`."
@@ -416,75 +458,103 @@ class Target:
                 f"Whether it ran is not known. {check}"
             ),
         )
+        not_run = (
+            f"failed: a fault on {self.self_host} while handling this request: {error}. "
+            f"It was not run."
+        )
+        deferred_to: int | None = None
         try:
             with self._lock():
                 record = self._read(request_id)
                 if record is None:
-                    raise FileNotFoundError(f"its record {self._path(request_id)} is missing")
-                op = record.request.get("op")
-                if record.state == "done":
-                    assert record.result is not None
-                    result = record.result
-                    stored = "its result was already stored, and that is the answer"
+                    if frame is None:
+                        raise FileNotFoundError(f"its record {self._path(request_id)} is missing")
+                    op = frame.get("op")
+                    result["stderr"] = not_run
+                    if not self._write_new(request_id, frame, self._clock(), "done", result):
+                        raise FileExistsError("a record for it appeared meanwhile")
+                    stored = "a record was written for it, stored as failed"
                 else:
-                    how = (
-                        f"It was started, so its effect may be partial. {check}"
-                        if record.state == "running"
-                        else "It was not run."
+                    op = record.request.get("op")
+                    mine = (
+                        ours
+                        if ours is not None
+                        else (record.bridge_pid, record.bridge_pid_start)
+                        == (self.bridge_pid, self.bridge_pid_start)
                     )
-                    result["stderr"] = (
-                        f"failed: a fault on {self.self_host} while handling this request: "
-                        f"{error}. {how}"
-                    )
-                    self._write(
-                        request_id,
-                        record.model_copy(
-                            update={
-                                "state": "done",
-                                "result": result,
-                                "bridge_pid": self.bridge_pid,
-                                "bridge_pid_start": self.bridge_pid_start,
-                            }
-                        ),
-                    )
-                    stored = "its record was stored as failed"
+                    if record.state == "done":
+                        assert record.result is not None
+                        result = record.result
+                        stored = "its result was already stored, and that is the answer"
+                    elif not mine and process_is_alive(record.bridge_pid, record.bridge_pid_start):
+                        deferred_to = record.bridge_pid
+                    else:
+                        result["stderr"] = (
+                            f"failed: a fault on {self.self_host} while handling this request: "
+                            f"{error}. It was started, so its effect may be partial. {check}"
+                            if record.state == "running"
+                            else not_run
+                        )
+                        self._write(
+                            request_id,
+                            record.model_copy(
+                                update={
+                                    "state": "done",
+                                    "result": result,
+                                    "bridge_pid": self.bridge_pid,
+                                    "bridge_pid_start": self.bridge_pid_start,
+                                }
+                            ),
+                        )
+                        stored = "its record was stored as failed"
         except Exception as write_exc:
             store_error = f"{type(write_exc).__name__}: {write_exc}"
             with _unrecorded_lock:
                 _unrecorded[self._memo_key(request_id)] = result
+        if deferred_to is not None:
+            record_state = f"held by live bridge pid {deferred_to}"
+        elif store_error is None:
+            record_state = "done"
+        else:
+            record_state = f"not updated: {store_error}"
         log_error: str | None = None
         try:
             self._log(
                 "fault",
                 request_id=request_id,
                 op=op,
-                outcome=result["outcome"],
-                exit=result["exit"],
-                summary=_summary(result),
+                outcome=None if deferred_to is not None else result["outcome"],
+                exit=None if deferred_to is not None else result["exit"],
+                summary=None if deferred_to is not None else _summary(result),
                 error=error,
-                record="done" if store_error is None else f"not updated: {store_error}",
+                record=record_state,
             )
         except Exception as log_exc:
             log_error = f"{type(log_exc).__name__}: {log_exc}"
         text = (
             f"a sleeper request from this peer ({op or 'op unknown'}, request_id "
-            f"{request_id}) hit a fault on this host: {error}. It was answered "
-            f"'{result['outcome']}'"
+            f"{request_id}) hit a fault on this host: {error}. "
         )
-        if store_error is None:
-            text += f"; {stored}."
+        if deferred_to is not None:
+            text += (
+                f"Its record is held by another live bridge process (pid {deferred_to}), "
+                f"which answers it; it is sent from here when the record turns done."
+            )
+        elif store_error is None:
+            text += f"It was answered '{result['outcome']}'; {stored}."
         else:
             text += (
-                f", but its record could NOT be updated ({store_error}), so "
-                f"sleeper-ops/in/{self.peer}/{request_id}.json still says it is in progress. "
-                f"This bridge process keeps the answer in memory and gives it to any resend "
-                f"while it lives; after a restart the record's own rules apply."
+                f"It was answered '{result['outcome']}', but its record "
+                f"sleeper-ops/in/{self.peer}/{request_id}.json could NOT be updated "
+                f"({store_error}), so it does not hold that answer. This bridge process keeps "
+                f"the answer in memory and gives it to any resend while it lives; after a "
+                f"restart the record's own rules apply."
             )
         if log_error is not None:
             text += f" The audit line could not be written either ({log_error})."
         with contextlib.suppress(Exception):
             self._note(text)
-        return result
+        return None if deferred_to is not None else result
 
     def _execute(self, request_id: str, op: str, raw_args: object, path_env: str) -> dict[str, Any]:
         """Run ``op`` through the same function the local command calls."""
@@ -733,8 +803,9 @@ def prune_records(store: StateStore, now: datetime | None = None) -> int:
 
 Deliver = Callable[[dict[str, Any] | None], None]
 """Where :class:`Worker` hands a result: the bridge's main thread sends it.
-``None`` means the request was not run here (another process holds it); a
-fault in this process is never ``None`` but ``failed`` (:meth:`Target.fault`)."""
+``None`` means the request was not run here because another live process holds
+it. A fault is never ``None`` for that reason alone: :meth:`Target.fault` answers
+it ``failed``, unless the record shows another live process holds the request."""
 
 
 class Worker:
@@ -770,7 +841,7 @@ class Worker:
             try:
                 result = target.run(request_id)
             except Exception as exc:  # a fault answers `failed`; it must not end the worker
-                result = target.fault(request_id, exc)
+                result = target.fault(request_id, exc)  # Never raises.
             deliver(result)
 
     def close(self, timeout: float = STOP_WAIT_S) -> bool:

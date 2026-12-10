@@ -810,7 +810,7 @@ class TestFault:
         assert record_of(switched_on, sent["request_id"]).state == "running"
         (note,) = notes
         assert ENOSPC_TEXT in note
-        assert "its record could NOT be updated" in note
+        assert "could NOT be updated" in note
         assert "keeps the answer in memory and gives it to any resend" in note
         fault = audit(switched_on)[-1]
         assert fault["event"] == "fault"
@@ -929,3 +929,126 @@ class TestFault:
         assert worker.close(timeout=10)
         (result,) = got
         assert result is not None and result["outcome"] == "failed"
+
+
+class TestFaultOnReceipt:
+    """Any fault on the target, receiving a request too, answers ``failed`` (owner, 2026-12-10).
+
+    Review 6284605137: a ``received`` line that failed after the record was
+    written ``queued`` left the request with no worker and every resend waiting
+    on it for the life of the process.
+    """
+
+    def test_a_received_line_that_fails_once_is_answered_and_its_resend_too(
+        self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The review's probe: the ``received`` line fails once, then the disk recovers."""
+        notes: list[str] = []
+        t = target(switched_on, note=notes.append)
+        sent = frame("list")
+        real_log = Target._log  # pyright: ignore[reportPrivateUsage]
+        failed_once: list[str] = []
+
+        def received_fails_once(self: Target, event: str, **fields: object) -> None:
+            if event == "received" and not failed_once:
+                failed_once.append(event)
+                raise ENOSPC
+            real_log(self, event, **fields)
+
+        monkeypatch.setattr(Target, "_log", received_fails_once)
+        receipt = t.receive(sent)
+
+        assert receipt.action == "reply"
+        result = receipt.result
+        assert result is not None
+        assert (result["outcome"], result["exit"]) == ("failed", 1)
+        assert result["stderr"].endswith(f"{ENOSPC_TEXT}. It was not run.")
+        record = record_of(switched_on, sent["request_id"])
+        assert (record.state, record.result) == ("done", result)
+        (note,) = notes
+        assert ENOSPC_TEXT in note and "its record was stored as failed" in note
+        assert [(x["event"], x["record"]) for x in audit(switched_on)] == [("fault", "done")]
+        resent = t.receive(sent)
+        assert (resent.action, resent.result) == ("reply", result)
+        assert audit(switched_on)[-1]["event"] == "duplicate"
+
+    def test_a_record_that_cannot_be_created_is_answered_from_memory(
+        self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        notes: list[str] = []
+        t = target(switched_on, note=notes.append)
+        sent = frame("list")
+        monkeypatch.setattr(Target, "_write_new", raise_enospc)
+
+        receipt = t.receive(sent)
+
+        assert receipt.action == "reply" and receipt.result is not None
+        result = receipt.result
+        assert (result["outcome"], result["exit"]) == ("failed", 1)
+        assert result["stderr"].endswith(f"{ENOSPC_TEXT}. It was not run.")
+        assert "could NOT be updated" in notes[0]
+        assert audit(switched_on)[-1]["record"] == f"not updated: {ENOSPC_TEXT}"
+        # Still failing, or recovered: while this process lives, the same answer.
+        assert t.receive(sent).result == result
+        monkeypatch.undo()
+        assert t.receive(sent).result == result
+        assert not list((switched_on.root / "sleeper-ops" / "in" / "kaladin").glob("*.json"))
+
+    def test_a_record_that_cannot_be_read_on_receipt_is_answered_from_memory(
+        self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        notes: list[str] = []
+        t = target(switched_on, note=notes.append)
+        sent = frame("list")
+        monkeypatch.setattr(Target, "_read", raise_enospc)
+
+        receipt = t.receive(sent)
+
+        assert receipt.action == "reply" and receipt.result is not None
+        result = receipt.result
+        assert (result["outcome"], result["exit"]) == ("failed", 1)
+        assert ENOSPC_TEXT in result["stderr"]
+        assert "Whether it ran is not known" in result["stderr"]
+        assert ENOSPC_TEXT in notes[0]
+        assert t.receive(sent).result == result
+        assert t.result_if_done(sent["request_id"]) == result
+
+    def test_an_answer_whose_audit_line_fails_is_failed_and_stored(
+        self, store: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A ``refused`` whose one line can't be written: a fault, so ``failed``, stored."""
+        t = target(store)
+        sent = frame("list")
+        monkeypatch.setattr(Target, "_log_once", raise_enospc)
+        result = t.receive(sent).result
+        assert result is not None
+        assert result["outcome"] == "failed"
+        assert result["stderr"].endswith(f"{ENOSPC_TEXT}. It was not run.")
+        assert record_of(store, sent["request_id"]).result == result
+        assert t.receive(sent).result == result
+
+    def test_a_fault_on_a_request_another_live_process_holds_leaves_it_to_that_process(
+        self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A resend that faults reading a record another live bridge holds is not answered
+        ``failed`` over it: that process runs it and answers, and a ``failed`` stored over
+        its record would disagree with the answer it then writes."""
+        notes: list[str] = []
+        sent = frame("list")
+        holder = target(switched_on, bridge_pid=os.getppid(), bridge_pid_start=None)
+        assert holder.receive(sent).action == "run"
+        t = target(switched_on, note=notes.append)
+        real_read = Target._read  # pyright: ignore[reportPrivateUsage]
+        calls: list[str] = []
+
+        def read_fails_once(self: Target, request_id: str) -> RequestRecord | None:
+            calls.append(request_id)
+            if len(calls) == 1:
+                raise ENOSPC
+            return real_read(self, request_id)
+
+        monkeypatch.setattr(Target, "_read", read_fails_once)
+        assert t.receive(sent).action == "wait"
+        assert record_of(switched_on, sent["request_id"]).state == "queued"
+        assert f"held by another live bridge process (pid {os.getppid()})" in notes[0]
+        assert audit(switched_on)[-1]["record"] == f"held by live bridge pid {os.getppid()}"

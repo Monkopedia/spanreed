@@ -1305,7 +1305,10 @@ down under its own operation. Instead:
 
 1. The reader validates the frame (below), checks the switch, checks expiry,
    writes the **idempotency record**, logs `received`, and queues the request for
-   a **worker thread** owned by this bridge process.
+   a **worker thread** owned by this bridge process. A fault in any of this (the
+   record or the log failing to read or write) is answered `failed` on the spot,
+   like one in the worker (step 3, and "When things break"); the request is not
+   queued.
 2. The worker runs operations **one at a time, in arrival order** (R6, decision 6).
    A second operation that arrives while one is running **waits** in the queue
    behind it. When the worker takes a request off the queue, it checks
@@ -1484,8 +1487,10 @@ expired-on-arrival request writes one line.
 - `event`: `received`, `done`, `refused`, `invalid`, `expired` (not run because its
   `expires_at` had passed, on arrival or while queued), `duplicate` (answered from
   the idempotency record without running again), `interrupted`, `fault` (a fault
-  on the target while handling it, answered `failed`; it carries `error`, the
-  exception text, and `record`, `done` or why the record could not be updated).
+  on the target while receiving or running it, answered `failed`; it carries
+  `error`, the exception text, and `record`: `done`, why the record could not be
+  updated, or the live bridge that holds it). A fault on receipt can leave
+  `fault` as the request's only line, with no `received` before it.
 - `peer` is the host label the peer gave in `hello`. It is self-asserted and
   identifies nothing; it is logged so a person can tell links apart.
 - `args` is logged **in full**, including every `claude_args` value, since those
@@ -1630,15 +1635,23 @@ fail with "name already held" and report a failure for something that worked.
   up to 60 s on the target, as locally, then fails with the local message. The
   requester's 90 s default covers that wait.
 - **A fault on the target while handling a request** (decided by the owner
-  2026-12-10, #132): the record or the audit log fails to read or write, for
-  example `OSError: [Errno 28] No space left on device`. The request is answered
+  2026-12-10, #132, for any fault, receiving the request or running it): the
+  record or the audit log fails to read or write, for example `OSError: [Errno
+  28] No space left on device`, in the reader (looking the record up, writing
+  it, or logging `received`, `refused`, `invalid` or `expired`) or in the
+  worker. The request is answered
   `outcome: "failed"`, exit 1, with the exception text, and whether it ran: "It
-  was not run" if its record was still `queued`, "It was started, so its effect
-  may be partial" if `running`, "Whether it ran is not known" if the record
-  could not be read. Its record is then stored `done` with that answer if it can
-  be written, so a resend gets the same `failed` from the record. A record that
-  was already `done` when the fault hit (the fault was in its audit line) keeps
-  its stored result, and that is the answer, since every resend gets it too. The
+  was not run" if it had no record or its record was still `queued`, "It was
+  started, so its effect may be partial" if `running`, "Whether it ran is not
+  known" if the record could not be read. Its record is then stored `done` with
+  that answer if it can be written (created, if there was none), so a resend
+  gets the same `failed` from the record. Two records keep their own answer, as
+  for any resend. One already `done` when the fault hit (the fault was in its
+  audit line) keeps its stored result, and that is the answer, since every
+  resend gets it too. One `queued` or `running` in another live bridge process
+  (a resend here hit the fault, say reading it) is left to that process, which
+  answers it, and this bridge watches it as for any such resend; a `failed`
+  stored over it would disagree with the answer that process then writes. The
   fault is put on the peer record's note, with whether the record could be
   updated, and logged as a `fault` line if the log can be written. It is never
   treated as "another process holds it": that would leave the request waiting
@@ -1648,7 +1661,10 @@ fail with "name already held" and report a failure for something that worked.
   receives while it lives, ahead of the record, which still says `queued` or
   `running` or cannot be read. After the process exits the memory is gone and
   the record's own rules apply: `running` in a dead process is answered
-  `interrupted`; `queued` in a dead process is re-queued, or `expired`.
+  `interrupted`; `queued` in a dead process is re-queued, or `expired`; no
+  record is a new request. The reader's catch-all for a frame it could not
+  handle names a fault on this host, not a version skew, for a sleeper frame;
+  with the above it is reached only by a defect.
 - **Duplicated on reconnect.** Covered by the idempotency record above.
 - **The requesting CLI is killed** before its timeout. Its `.json` or `.sent` file
   stays, but the bridge sends it only until `expires_at` and then renames it

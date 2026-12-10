@@ -195,6 +195,14 @@ Still open:
     written, and the fault goes on the peer record's note. Before, the worker read it as
     "another process holds it", so the request sat `running` unanswered and unnoted and every
     resend waited on it. Design in `architecture.md`, "When things break".
+  - *A fault while receiving a request* (resolved by the owner 2026-12-10, #132, extending the
+    one above): "*any* fault on the target, whether while receiving a request or while running
+    it, answers `failed` with the exception text. It is noted on the peer record, and resends
+    get the same answer." Before (review 6284605137), a `received` line that failed after the
+    record was written `queued` left it with no worker and every resend waiting on it, and
+    other faults on receipt went unanswered under a note blaming a version skew. Built: as for
+    a fault in the worker. A record another live bridge process holds is left to it, as the
+    existing rules say for any resend.
   - *What a resend gets after a fault whose record could not be updated* (resolved by the owner
     2026-12-10, #132): "if the request record can't be written, the bridge keeps the `failed`
     answer in memory and gives it to resends for as long as it is alive. After a restart, the

@@ -310,6 +310,23 @@ class Bridge:
                 # bridge then looked alive — the main thread kept forwarding
                 # mail — while silently ingesting nothing, which is one of the
                 # ways the reported symptom is produced. Record and carry on.
+                # A sleeper frame lands here only on a fault in this host's own
+                # state (Target.receive answers its faults itself, #132), so
+                # blaming a version skew would send the reader the wrong way.
+                if kind in ("sleeper-op", "sleeper-op-result"):
+                    self._note(
+                        f"a {kind!r} frame from the peer could not be processed and was "
+                        f"DROPPED: {type(exc).__name__}: {exc}. This is a fault on this "
+                        "host, not in the frame; the bridge is still up. "
+                        + (
+                            "It was not answered, so the requester's CLI will report "
+                            "'outcome unknown' (exit 3)."
+                            if kind == "sleeper-op"
+                            else "Its result was not written, so the CLI waiting on it "
+                            "will report 'outcome unknown' (exit 3)."
+                        )
+                    )
+                    continue
                 self._note(
                     f"a {kind!r} frame from the peer could not be processed and was "
                     f"DROPPED: {type(exc).__name__}: {exc}. The bridge is still up and "
