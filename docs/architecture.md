@@ -477,7 +477,7 @@ has no Monitor. This is not a headless worker like a Codex worker: the owner ask
 interactive model.
 
 The evidence is [findings.md, Test 15](findings.md#test-15-can-another-process-wake-an-antigravity-cli-session-2026-12-10).
-This section is the design. Questions G1 to G13 in
+This section is the design. Questions G1 to G14 in
 [`open-questions.md`](open-questions.md#antigravity-sessions-designed-not-built) are the owner's to
 answer, and this section is written as if each recommendation there is taken.
 
@@ -638,8 +638,9 @@ with `spanreed agy`" (rule 7).
 - **Stop** records the `conversationId` if it changed. A resumed conversation (`--conversation`,
   `-c`, `/resume`) fires no SessionStart (measured), so its first turn's Stop is where it becomes
   known. Stop runs once per turn, so it costs little.
-- **PreInvocation** is the next-turn notice (G7, below). It runs before every model call, so it
-  returns at once unless `invocationNum` is 0.
+- **PreInvocation** runs before every model call. At every call it records `model_call_at`, which
+  confirms a pending ring (see "Delivery"); it writes only when a ring is pending. At
+  `invocationNum` 0 it also gives the next-turn notice (G7, below).
 - **The MCP server** is `spanreed-mcp` in the plugin's `mcp_config.json`. `agy` starts it once
   per process, at the first prompt, with the plugin directory as its cwd. It does not restart it
   on `/clear`, and its environment carries no conversation id (all measured). So a cwd-derived
@@ -719,15 +720,37 @@ to reply with **the spanreed** `send_message`. `agy` has a `send_message` tool o
 `agy` namespaces a plugin's tools when their names collide was not checked. **No message body goes
 in the doorbell.**
 
-**`announced_through` advances only when the ring is known to have reached a turn**, always
-under `agy/<pid>.lock`:
+**`announced_through` advances only when a model call is seen after the ring**, always
+under `agy/<pid>.lock`. `agy` gives one signal that a model call happened: the PreInvocation
+hook, which fires before every model call of a turn (documented, and measured as `invocationNum`
+0 to 7 in one turn). What the signal shows is that a model call ran after the ring. That the
+ring's text was in that call is *inferred*, from two measurements: a ring sent mid-turn was
+answered at the turn's next model call, and a message held by `agy` was delivered with the
+conversation's next turn. Nothing exposes the content of a model call, so this is as close as
+the design can get, and the doc does not claim more.
+
+Every ring answered 200, whether sent mid-turn or to an idle conversation, therefore starts out
+**pending**. The waker records `ring_pending` (`through`, `sent_at`), and the PreInvocation hook,
+at **every** `invocationNum`, records `model_call_at`.
 
 | Ring outcome | `announced_through` |
 |---|---|
-| 200, and `runState` was `RUNNING` when it was sent | advances at once: a ring mid-turn is read at that turn's next model call (measured) |
-| 200 to an idle conversation | does not move yet. The waker sets `ring_pending` (`through`, `sent_at`). It advances, and `ring_pending` is cleared, when `runState` leaves `RUN_STATE_IDLE` or a turn's PreInvocation hook records a start after `sent_at`, whichever comes first, within 10 s |
-| 200, and neither within 10 s | does not move. `ring_pending` is cleared and the note says the ring was not confirmed, so the next-turn notice announces those lines. If `agy` also held the message and delivers it late, as it does for a conversation with no turn yet (measured), the agent sees the doorbell twice. That duplicate is accepted: shown twice beats never shown |
-| not 200, or no answer | does not move. Logged with the status and body. The next new line, or the next-turn notice, covers those lines. After 3 such rings in a row, `wake` becomes `off` with the last error as its note |
+| 200, then a PreInvocation after `sent_at` | **confirmed**: advances to `through`, and `ring_pending` is cleared |
+| 200 mid-turn, then Stop with no PreInvocation after `sent_at` | the ring landed in the turn's last model call, and the turn ended without another. What `agy` does with it then (runs another call, holds it for the next turn, or drops it) was not measured. The marker does not move. The conversation is now idle, so the waker **rings again once**, and that ring is handled as an idle one (next row) |
+| 200 to an idle conversation, then no PreInvocation within 10 s | **unconfirmed**: the marker does not move, `ring_pending` is cleared, and the note says the ring was not confirmed, so the next-turn notice announces those lines. If `agy` also held the message and delivers it late, the agent sees the doorbell twice. That duplicate is accepted: shown twice beats never shown |
+| not 200, or no answer | does not move, and nothing is pending. Logged with the status and body. The next ring, or the next-turn notice, covers those lines. After 3 such rings in a row, `wake` becomes `off` with the last error as its note (G14) |
+
+**A turn the person starts also confirms a pending ring.** Its PreInvocation comes after
+`sent_at` just as the ring's own turn would. So confirmation means "a model call ran after the
+ring", not "the ring started a turn". That is accepted, because of the two measurements above: a
+ring is read at the next model call, whatever started it. `runState` is not used to confirm a
+ring, since leaving idle says no more than the hook does and arrives later.
+
+**New mail while a ring is pending is not rung.** At most one ring is pending at a time. Lines
+that arrive meanwhile wait. When the pending ring is confirmed, any lines past the new marker are
+rung at once as one new ring. When it is unconfirmed, or re-rung after Stop, the ring covers every
+line past the marker, the waiting ones included. A turn that starts in the meantime shows the
+waiting lines through the next-turn notice.
 
 Why a doorbell:
 
@@ -754,10 +777,9 @@ measured).
 
 ### The next-turn notice (G7)
 
-The PreInvocation hook, at `invocationNum` 0, records that a turn started (`turn_started_at`),
-then compares the inbox with `announced_through`. It skips lines up to a `ring_pending` younger
-than 10 s, because the turn now starting is most likely the one that ring started. If lines lie
-past both, the hook injects the same doorbell text as a `systemMessage` and advances
+The PreInvocation hook, at `invocationNum` 0, first confirms any pending ring (this call comes
+after it), which advances `announced_through` to the ring's `through`. It then compares the inbox
+with `announced_through`. If lines lie past it, the hook injects the same doorbell text as a `systemMessage` and advances
 `announced_through` under `agy/<pid>.lock`. `announced_through: null` means the inbox was empty
 at launch, so every line in it is unannounced. If the marker's `msg_id` is no longer in the inbox
 (the file was rewritten), every line is treated as unannounced and the note says so: shown again
@@ -862,16 +884,21 @@ returns `delivered_to_live_session: false` with that text in `delivery`. For a m
 mirrored row's `agy.wake` decides in the same way, as of the last sync, and the text says how old
 that sync is.
 
+**An older peer ignores the `agy` field.** Its `Agent` model does not forbid unknown fields, so it
+mirrors the row as an ordinary live session and tells its senders "live" even when the wake is
+off. The mail still reaches the inbox and the next-turn notice, but that peer's senders are not
+told the session cannot be woken until the peer updates.
+
 | Situation | `wake` | What happens to mail |
 |---|---|---|
 | launched, server not found yet | `starting` | waits; rung once the probe passes |
 | no conversation yet (before the first prompt) | `no_conversation` | waits; shown by the notice at the first turn |
 | tested version, probe passed | `on` | rung |
 | untested version, probe passed | `on_untested` | rung; the note names the version |
-| port not found, token refused, or a probe check failed | `off` | the note names the cause; shown at the next turn |
+| port not found, token refused, or a probe check failed at launch | `off` until a restart with `spanreed agy`: the binary does not change within a process | the note names the cause; shown at the next turn |
 | the recorded conversation is no longer open (`/clear`, `/resume`) | `held` | waits until a hook records the new one, then rung |
-| a ring got 200 but no turn started within 10 s | the state stays; the note says "not confirmed" | `announced_through` does not move; shown at the next turn |
-| a ring got a non-200 | `off` after 3 in a row; each one logged | `announced_through` does not move; rung again with the next line, or shown at the next turn |
+| a ring got 200 but no model call followed (within 10 s if idle; before Stop if mid-turn, after one re-ring) | the state stays; the note says "not confirmed" | `announced_through` does not move; shown at the next turn |
+| a ring got a non-200 | `off` after 3 in a row; each one logged | `announced_through` does not move; rung again with the next line, or shown at the next turn. While off, the waker re-runs the probe every 60 s and returns to the previous state when it passes (G14) |
 | the waker died, `agy` still running | `waker_dead`, overlaid on read (above), and so on peers too | shown at the next turn; restart with `spanreed agy` |
 | `agy` exited | the row is stale by pid; the waker deletes the record and token | as for any stopped session |
 | `/proc` missing (macOS; G13) | `off` | shown at the next turn |

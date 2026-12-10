@@ -138,7 +138,9 @@ bridge pushes its registry snapshot from `list_agents`, the overlaid value is wh
 live for such a row only when `wake` is `on` or `on_untested`. Otherwise `send` exits 3, and
 `send_message` returns `delivered_to_live_session: false`, with the note in the reason. For a
 mirrored `<id>@<host>` agy row with its link attached, the mirrored `agy.wake` decides in the same
-way.
+way. **An older peer ignores the field** (the `Agent` model does not forbid unknown fields), so
+it mirrors the row as an ordinary live session and tells its senders "live" even when the wake
+is off.
 
 **A local sleeper is present while its record exists, whatever its `pid`.** An asleep sleeper has
 no process; its row carries `pid` 0, which is never alive (`kill(0, 0)` would signal our own
@@ -274,7 +276,7 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   "conversation_seen_by": "SessionStart",
   "announced_through": "<msg_id or null>",
   "ring_pending": {"through": "<msg_id>", "sent_at": "2026-12-10T19:58:49Z"},
-  "turn_started_at": "2026-12-10T19:58:51Z"
+  "model_call_at": "2026-12-10T19:58:51Z"
 }
 ```
 
@@ -298,10 +300,13 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   only for a confirmed ring (`architecture.md`, "Delivery"), never for one that was not
   answered 200 or not confirmed. The PreInvocation hook advances it when it injects a notice.
   Both do so under `agy/<pid>.lock`.
-- `ring_pending` is a ring answered 200 to an idle conversation and not yet confirmed. It is
-  `null` otherwise, and is cleared on confirmation or after 10 s. `turn_started_at` is written by
-  the PreInvocation hook at `invocationNum` 0. It is one of the two ways a pending ring is
-  confirmed, and the hook skips lines covered by a `ring_pending` younger than 10 s.
+- `ring_pending` is a ring answered 200, mid-turn or idle, that no model call has followed yet.
+  At most one is pending, and new mail is not rung while it is. It is `null` otherwise. It is
+  cleared when a PreInvocation after `sent_at` confirms it (a turn the person started counts), or
+  when it is judged unconfirmed: after 10 s with no model call for an idle ring, and at Stop for
+  a mid-turn ring, which is then rung once more (`architecture.md`, "Delivery").
+- `model_call_at` is written by the PreInvocation hook at every `invocationNum` while a ring is
+  pending. It is the only signal `agy` gives that a model call ran.
 - `waker_pid` / `waker_pid_start` are the double-forked waker's, recorded by the launcher.
 
 **The wake call** that the waker sends, and the probe calls, are specified in `architecture.md`
@@ -465,7 +470,7 @@ Re-deriving from the cwd is only correct while the session stands where it start
 
 So identity is resolved against the session, in this order:
 
-1. `SPANREED_AGENT_NAME`, if set — an explicit override outranks everything. (Designed, not built: `SPANREED_AGENT_ID`, when set, outranks it here too; see the override above.)
+1. `SPANREED_AGENT_NAME`, if set — an explicit override outranks everything. (Designed, not built: `SPANREED_AGENT_ID`, when set, outranks it here too; see the override above. Also designed, not built: `SPANREED_AGY_SESSION` outranks both, but only when its pid is the caller's parent and has a live `agy/<pid>.json`, whose `agent_id` is then the answer; see the Antigravity paragraph under "Minting".)
 2. The registry entry whose `pid` is `$CLAUDE_PID`, if exactly one **live** entry matches. A session's *own* entry records that value (see "What `pid` means" below), which is what makes the lookup work. Not every writer does (the table in "What `pid` means" lists each one that does not), so this is a lookup that usually succeeds, not an invariant the store guarantees. A `$CLAUDE_PID` that is not a positive integer written in decimal digits matches nothing, `0` included: an asleep sleeper's row carries `pid` 0 by design (see `registry.json` above), so an anchor of 0 would otherwise adopt that sleeper's identity.
 3. Otherwise, the cwd derivation above. This is the path for a human running `spanreed` at a terminal, who has no session to belong to; it is also what a session gets before its hook has run.
 

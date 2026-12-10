@@ -328,7 +328,7 @@ Design in [`architecture.md`](architecture.md#antigravity-sessions), evidence in
 [findings.md, Test 15](findings.md#test-15-can-another-process-wake-an-antigravity-cli-session-2026-12-10).
 The request is #140: `agy` sessions on the bus, with a live wake of the idle TUI. One policy is
 already the owner's (2026-12-10, on #140): check the version and warn on every launch, and never
-pin `agy`. G1 to G5 are #140's five open questions. G6 to G11 came up while designing, and G12 and G13 came up in review 6287561008. **All are
+pin `agy`. G1 to G5 are #140's five open questions. G6 to G11 came up while designing, G12 and G13 came up in review 6287561008, and G14 in review 6288768200. **All are
 open.** Each has a recommendation, and the design is written as if each one is taken.
 
 - **G1. Full message or doorbell in `SendAgentMessage`'s `content`.** *Recommendation: a
@@ -425,6 +425,14 @@ open.** Each has a recommendation, and the design is written as if each one is t
   notice still working. Neither `agy` nor any of these mechanisms has been tried on macOS, so
   porting them (with `lsof` for the port, for instance) would be designed blind. The owner's
   fleet includes a Mac, so this is his call, not an assumption the design should make.
+- **G14. Wake turned off by failing rings: for good, or until it recovers?** After 3 rings in a
+  row that get no 200, the waker sets wake `off`. *Recommendation: while it is off for this
+  reason, the waker re-runs the behavioural probe every 60 s and returns to the previous state
+  when the probe passes, noting the episode.* A probe pass is the same evidence the launch uses, so
+  returning is not a guess, and a server that was briefly busy should not cost the session its
+  wake until a restart. The alternative is to stay `off` until `spanreed agy` is run again, which
+  is simpler and never flaps. A probe that fails **at launch** stays `off` until a restart either
+  way, because the binary it tested does not change within a process.
 
 ## Out-of-scope (for now)
 
