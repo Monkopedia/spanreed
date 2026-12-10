@@ -448,6 +448,36 @@ class TestProtocolFaults:
         # object, the next says what the policy did about it.
         assert "with a `params` member that is a str" in log
 
+    @pytest.mark.parametrize("error", ['"turn refused"', '{"code": null}', '{"code": "E42"}'])
+    def test_a_malformed_turn_start_error_fails_that_message_not_the_worker(
+        self, make_worker: MakeWorker, store: StateStore, error: str
+    ) -> None:
+        """Issue #137: each of these used to raise something other than a
+        `CodexError`, so the worker died without replying and without moving
+        its cursor, and a restart replayed the message into the same crash."""
+
+        def refuse(stub: StubServer, msg: dict[str, Any]) -> None:
+            method = msg.get("method")
+            if method == "initialize":
+                stub.reply(msg["id"], {"serverInfo": {"name": "stub"}})
+            elif method == "thread/start":
+                stub.reply(msg["id"], {"threadId": "thr-1"})
+            elif method == "turn/start":
+                raw_frame(stub, f'{{"id": {msg["id"]}, "error": {error}}}'.encode())
+            else:
+                stub.reply(msg["id"], {"ok": method})
+
+        _stub, worker = make_worker(refuse)
+        register_sender(store)
+        mail(store, worker, "go")
+
+        assert worker.run(max_polls=1) == 1
+        (reply,) = replies(store)
+        assert "the turn could not start" in reply.body
+        assert "malformed JSON-RPC error" in reply.body
+        assert "the response to turn/start carried a malformed JSON-RPC error" in log_of(worker)
+        assert worker.run(max_polls=1) == 0, "the message must not be replayed"
+
     def test_an_accepted_turn_with_no_terminal_event_is_reported_as_unfinished(
         self, make_worker: MakeWorker, store: StateStore
     ) -> None:
