@@ -476,6 +476,8 @@ Stage 3: the turn hooks, idle detection, `request_sleep`, and ending Claude.
 Measured end to end in findings Tests 12 and 13. Managing sleepers across
 `conjoin` (#86) is being built in stages, and nothing reaches a peer yet; see
 "Managing a peer's sleepers over `conjoin`".
+Adopting a running agent as a sleeper is designed, not built; see "Adopting a running
+agent".
 The resume mechanics are measured in
 [findings.md](findings.md#test-6-can-a-claude-session-in-tmux-be-exited-and-resumed-by-session-id-2026-11-13).
 Anything not measured is listed under "Not verified yet" rather than stated as fact.
@@ -536,9 +538,10 @@ source of truth, and it survives a reboot:
 
 | field | meaning |
 |---|---|
-| `name`, `agent_id` | `agent_id` is `agent-<name>`, validated by `validate_agent_id` |
+| `name`, `agent_id` | `agent_id` is `agent-<name>`, validated by `validate_agent_id`. An adopted record keeps the id it had (designed, not built; see "Adopting a running agent"), so code must read the field, never derive it from the name |
 | `cwd` | the directory Claude runs in |
-| `session_id` | a UUID chosen at create; `--session-id` on the first launch, `--resume` after that |
+| `session_id` | a UUID chosen at create; `--session-id` on the first launch, `--resume` after that. An adopted record takes the existing conversation's id, so its first launch is already `--resume` |
+| `adopted` | absent unless adopted (designed, not built): when, the pid of the id's row before adoption, the inbox snapshot, and how `read_through` was chosen |
 | `permission_mode` | fixed at create; passed on every launch |
 | `model`, `claude_args` | fixed at create; `--model` and the extra `claude` arguments given after `--`, passed on every launch after spanreed's own flags |
 | `idle_timeout_s` | default 900 (15 min), set per sleeper |
@@ -867,7 +870,10 @@ defined carefully, because a careless version loses mail:
 
 **`read_through` starts at the end of the inbox** when the sleeper is created. A
 `retire X` followed by `create X` (`retire` leaves the inbox in place) must not
-replay X's whole history into a fresh conversation.
+replay X's whole history into a fresh conversation. An **adopted** record is the
+exception: it starts after the last line its conversation's transcript shows as
+delivered, since that conversation is not fresh (designed, not built; see "Where
+`read_through` starts" under "Adopting a running agent").
 
 The owner rejected an at-least-once design that could redeliver messages; this is
 the exact alternative.
@@ -1771,10 +1777,464 @@ only. To measure before the `--host` commands ship:
 - **macOS as the target**, where none of this, and nothing about sleepers, has been
   run.
 
+### Adopting a running agent
+
+**Status: designed, not built.** Nothing in this section has been run. Facts below that
+come from reading the code or looking at this machine say so. Anything that needs a
+measurement is under "Not verified yet (adoption)". What was observed on this machine
+is in [findings.md](findings.md#observations-for-adopting-a-running-agent-2026-11-25),
+not here. The points the request does not settle are A1–A15 in
+[open-questions.md](open-questions.md#adopting-a-running-agent-as-a-sleeper-designed-not-built).
+The owner answered them on 2026-12-10 (PR #129 comments). This section describes the
+design as answered, and names the question each choice comes from.
+
+**The request.** The owner's request of 2026-11-25, as main-coordinator relayed it.
+It is a relay, not a comment from his own account:
+
+> let 'spanreed sleeper create' ADOPT an existing running agent seamlessly, so the
+> fleet can move idle repo agents to sleepers and free their RAM for builds. Two gaps
+> today: (1) create always mints a new session UUID, so add an option to supply an
+> EXISTING session id, so the first wake uses '--resume <id>' rather than
+> '--session-id' and the agent keeps its conversation; (2) the agent_id is always
+> agent-<name>, so add a way to keep the existing id (e.g. agent-eac78acd for hauler),
+> so its inbox, cursor and every address that already points at it keep working.
+> Today's only workaround is --name eac78acd, which makes the display name the hex.
+> Also think through the handover: the existing live session must exit cleanly before
+> the sleeper takes over the same session id, with no window where both run or mail is
+> missed (does it adopt the existing inbox cursor?). Pilot targets once it lands:
+> hauler, sdbus-kotlin, lsp-kotlin.
+
+The request asks for three things: the conversation is kept (the first wake resumes it),
+the bus id is kept and the display name is not the hex, and the handover has no double
+run and no missed mail. The design meets no double run only on a condition ("What is
+guaranteed", under "The handover"). The rest is the author's design, as the owner's answers shaped
+it. In particular, **the owner stops the agent himself and then runs `create`**, and
+`create` refuses while the session is live (A1). `create` never ends a session.
+
+**The pilots** (hauler, sdbus-kotlin, lsp-kotlin) are listed with their ids and cwds in
+[findings.md](findings.md#observations-for-adopting-a-running-agent-2026-11-25). What
+matters for the design: all three have an id derived from their cwd, and all three run
+interactively in panes of the owner's own `claude` tmux session.
+
+#### What already works
+
+- **The runner already resumes any conversation it finds.** It passes `--resume` whenever
+  `find_transcript(session_id)` finds a transcript, and `--session-id` only when it finds
+  none (`sleeper_runner.run`). So gap (1) needs only `create` to accept an existing id.
+  The runner does not change.
+- **Keeping the id keeps the inbox and every address.** The inbox is
+  `inboxes/<agent_id>.jsonl`, and every address resolves to that id: `agent-eac78acd`,
+  the name `hauler`, and `agent-eac78acd@kaladin` as peers mirror it.
+- **There is no cursor to adopt.** `cursors/` is written only by Codex workers and
+  `conjoin` bridges (`codex_worker.py`, `bridge.py`). A Claude session keeps no cursor:
+  its Monitor is `tail -n 0`, and the only record of what it received is its transcript.
+  The transcript is what the read-check ("What counts as read") already reads, so adoption
+  takes its starting point from there. `cursors/` is not touched.
+
+#### The command
+
+```
+spanreed sleeper create --name N --cwd DIR --session-id UUID [--agent-id ID] --permission-mode MODE [--model M] [--idle-timeout 15m] [--trust] [-- CLAUDE_ARGS...]
+```
+
+This is a plain `create` with two more flags (A3).
+
+- **`--session-id UUID`** adopts that conversation. Its transcript must exist and be
+  readable in the known record shape, because the read-check is what makes adoption
+  lossless, and a transcript the check cannot read would make every line unread. Its
+  `cwd` must also match `--cwd`: the `cwd` of the transcript's first record of known
+  shape must equal the resolved `--cwd`. That is the directory the conversation was
+  started in, which is where Claude Code files it, and the runner launches in `--cwd`.
+  No other sleeper record may hold the same session id. Like the id, this is checked
+  again under the registry lock ("Name and id come apart"), because two creates under
+  different names take different sleeper locks.
+- **`--agent-id ID`** keeps that bus id. It must pass `validate_agent_id(...,
+  qualified_ok=False)`, so it is local and legal. No sleeper record may already hold it;
+  that is checked on the record's `agent_id` field, not on its name (see "Name and id
+  come apart"). Its registry row, if it has one, must not be live (step 1 of "The
+  handover"). Without `--agent-id`, the id is `agent-<name>` as today.
+- **`--name`** is required, as on every create. It must not be held by an existing
+  sleeper, or as an id or display name by any present agent. The stopped agent's own row
+  is stale, so it is not present and does not block its own name. With `--agent-id`,
+  the name need not match the id: that is the point (record `hauler`, id
+  `agent-eac78acd`).
+- **Nothing is copied from the old session.** `--permission-mode` is required, as on
+  every create (decision 2). `--model` and `CLAUDE_ARGS` are never read from the
+  conversation. `create` prints the model the transcript last ran as a hint, because a
+  different `--model` changes the model the conversation continues on.
+- **`--host PEER` with `--session-id` or `--agent-id` is refused** in v1 (A11). The
+  owner's workflow is to ssh to the agent's own host and adopt it there. `conjoin` then
+  mirrors the sleeper to peers, as it does any sleeper.
+
+Everything else is checked exactly as in a plain `create`: the permission mode, the
+claude-args allowlist, `--idle-timeout`, `--trust` and its home-folder refusal, and
+resolving `claude` and `spanreed` on the caller's `PATH`.
+
+**No `--adopt AGENT` in v1** (A3, narrowed by the owner on 2026-12-10). An earlier draft
+had a form that read the id, name, session id and cwd from a running agent's registry
+row and Claude Code's `~/.claude/sessions/<pid>.json`. Under A1 the agent has exited
+before `create` runs. Claude Code appears to delete that file at exit (findings.md), and
+the registry row holds no session id, so there was nothing left to read. A later
+version could add it back, for example by storing the session id on the registry row at
+session start. That is not designed here.
+
+#### Name and id come apart
+
+Today a sleeper's `agent_id` is always `agent-<name>`, and several sites rely on that
+rather than reading the field. An adopted record keeps its old id under a readable name
+(record `hauler`, id `agent-eac78acd`). So:
+
+- **The record is still keyed by its name.** The file and lock are `sleepers/<name>.*`,
+  and every `spanreed sleeper` subcommand takes the name. That keeps `wake hauler`,
+  `attach hauler` and `retire hauler` readable. Keying by the id's suffix instead would
+  reproduce the `--name eac78acd` workaround the request rejects.
+- **Every lookup from an id to a record reads the `agent_id` field.** That covers
+  `StateStore.sleeper_for` (today it strips `agent-` and reads the file of that name),
+  `sleeper_ids` (today it lists file names), and `sleeper wake`'s call to
+  `wake_if_needed(sleeper_agent_id(name))`. The cost: `sleeper_ids` parses each record
+  instead of listing a directory. Records are small, and a fleet has tens, not
+  thousands. For a record created before this change, `agent_id` is `agent-<name>`, so
+  every answer is unchanged.
+- **`create` refuses an id that any record holds**, whatever that record's name. Two
+  names can now map to one id: a later `create --name eac78acd` would otherwise mint
+  `agent-eac78acd` a second time. The sleeper lock is per name, so two creates under
+  different names for one id take different locks and could both pass a check made
+  under it. So the check is **repeated under the registry lock**, which every create
+  takes, beside a plain create's existing re-check for a live holder: if another record
+  now holds the id, `create` deletes its own record and refuses. The same re-check
+  covers the session id: two records holding one session id would mean two
+  `claude --resume` of one conversation, answering for two bus ids. At worst both
+  creates refuse, which is safe.
+- **The woken session must speak as the record's id.** The runner sets
+  `SPANREED_AGENT_NAME=<name>`, and the identity rules then mint `agent-<name>`. For an
+  adopted record that would be `agent-hauler`, a different agent with an empty inbox.
+  So (A7) the runner (`sleeper_runner.py`, where it sets `SPANREED_AGENT_NAME` today)
+  also sets `SPANREED_AGENT_ID=<record.agent_id>`. It is validated like any id and must
+  be unqualified, and it is set on every launch, so a record whose id is `agent-<name>`
+  behaves exactly as today. **Two functions mint an id from `SPANREED_AGENT_NAME`, and
+  both must read `SPANREED_AGENT_ID` first** (read from the code):
+  - `identity.derive_agent_identity` (`identity.py:35`). Reached by the SessionStart
+    hook (`_cmd_session_start`), by every MCP tool that asks who it is
+    (`mcp_server.py:274`, `291`, `311`, `363`), by `register`'s default
+    (`_cmd_register`), and by `_ensure_registered` for the name (all three in `cli.py`).
+  - `identity.session_agent_identity` (`identity.py:84`). It returns on
+    `SPANREED_AGENT_NAME` itself (precedence 1) before it ever calls
+    `derive_agent_identity`, so fixing only the first function leaves this one minting
+    `agent-hauler`. It is the CLI's path, through `_self_identity` (`cli.py`): the
+    inbox Monitor (`_cmd_inbox_watch`), `send`'s default sender (`_cmd_send`),
+    `agent-id`, and the other self-addressed commands (`_cmd_name`, `_cmd_focus`,
+    `_cmd_status`). A miss here would point the woken sleeper's Monitor at the wrong
+    inbox.
+
+  The implementation PR should route both through one helper and test each entry point
+  above in a woken adopted sleeper. Three readers use `SPANREED_AGENT_NAME` as the
+  **record key**, not as an id, and stay as they are: `request_sleep`
+  (`mcp_server.py:330`), the Monitor's replay (`_replay_sleeper_inbox` in `cli.py`)
+  and the turn hooks' `_activity` (`_sleeper_activity` in `cli.py`).
+
+#### The handover
+
+**The owner stops the agent, then runs `create`, and `create` refuses while the session
+is live** (A1, shape A). Two other shapes were considered and not chosen: the session
+adopting itself with a waiter that takes over when it exits (B), and `create` ending
+the live session itself (C). They are recorded under A1 in open-questions.md. Because
+ending the session is the owner's step, `create` signals no process, stops no Monitor
+and has nothing to undo, so it needs no freeze, abort path or recovery.
+
+1. **Check that nothing is live, under the sleeper lock.** `create` takes the lock and
+   refuses, naming what it found, while any of these holds (A9's checks, run at
+   adoption):
+   - **The id's registry row is live:** its `pid` is running with its `pid_start`. That
+     is the session, or another holder of the id, still running. `create` says to stop
+     it first.
+   - **(a) A process tails this id's inbox file.** A session's Monitor is
+     `tail -n 0 -F <inbox>`, so this finds every listening session, however its id was
+     minted. It is the one check that does not depend on Claude Code's internal files.
+   - **(b) A live pid's `~/.claude/sessions/<pid>.json` names this session id**, with a
+     matching `procStart`: the conversation is open somewhere, for example in a
+     hand-run `claude --resume`.
+   - **(c) For an id derived from a cwd, a live `sessions/<pid>.json` has that cwd**: a
+     session there mints the same id.
+   - **(d) A live `claude` process holds the conversation's transcript file open**
+     (found through `/proc/<pid>/fd`). Only processes running `claude` count, so a
+     person's `tail -f`, `less` or editor on the transcript does not block adoption or
+     wakes. The refusal names the pid and its command.
+
+   The row holds only the latest pid, and two sessions in one cwd share an id
+   (protocol.md), so the row alone cannot show a second session; (a) to (d) are there for
+   that. All but (a) are best-effort: (b) and (c) because the file is internal, and (d)
+   because a live `claude` was seen holding no transcript open between writes
+   (findings.md), so (d) sees a session only while it is writing. Then come the checks
+   of "The command" and of a plain create. Then `create` records the **inbox snapshot**
+   `S`: the inbox's current length, as the `InboxPosition` that `read_through` already
+   uses. Only lines at or before `S` can ever be treated as history ("Where
+   `read_through` starts").
+2. **Commit, still under the lock.** Compute `read_through` against the transcript and
+   `S`. The session has exited, so the transcript is complete. (That a session sharing
+   the id cannot still be mid-exit, past checks (a) to (d) but still alive, rests on
+   Claude Code's exit order, which is not verified; see "Not verified yet
+   (adoption)".) Write the record `asleep`
+   at generation 0, with `adopted`. Then, as a plain create does, replace the id's row
+   with the sleeper row under the registry lock ("The registry row, and what stays put").
+   Release the lock.
+3. **Wake at once if any line after `read_through` is unread** (A6), through the
+   ordinary wake path: generation 1, `--resume`, in a new tmux session. A sender that
+   wakes it first makes this wake a no-op.
+4. **Print what happened:** the values used, `S`, `read_through`, the lines that will be
+   replayed, the lines treated as history (A5), and any background work left unfinished
+   (A13, below).
+
+The lock is held for step 1's checks, one read of the transcript and two record writes.
+That is bounded, as a plain create's hold is. Background work is checked before the lock
+is taken, because it only produces a warning.
+
+**Background work: warn and list, then continue** (A13). The session has already been
+stopped, so background work it launched and never saw complete was probably cut off
+with it. `create` does not refuse for it. It lists each one as a warning, in its output,
+and goes on. It finds them in the transcript:
+
+- Every background launch writes a `tool_result`: "Async agent launched" for a
+  background agent, "Command running in background with ID: …" for a background Bash.
+  Every completion comes back as a `<task-notification>` (a `user` record, or a
+  `queued_command` attachment) carrying the launch's `<tool-use-id>` and a `<status>`
+  (`completed`, `killed`, `failed` or `stopped`). A launch whose `tool_use_id` has no
+  matching notification never completed. The pairing was measured by the reviewer of
+  #129 on one session's transcript and on the status counts across every project
+  (findings.md).
+- It reads the adopted transcript and its subagent transcripts
+  (`<project>/<session-id>/subagents/agent-*.jsonl`), for work a subagent launched. Each
+  unmatched launch is listed with its tool and its command or description, so a person
+  can rerun it or tell the agent.
+- **Monitor-tool launches are left out.** Most Monitor notifications carry no
+  `<tool-use-id>` (19 of 21 on the transcript the reviewer measured), so a Monitor that
+  finished would be listed as unfinished. A Monitor ends with its session in any case.
+
+The resumed conversation still holds the unmatched launches. Nothing tells the agent
+about them except what a person passes on from the warning.
+
+**Mail between stopping the agent and adopting it** waits in the inbox. Nothing delivers
+it: the session and its Monitor are gone, and the sleeper does not exist yet. A send to
+the id is accepted and queued (CLI exit 3). A send to the display name is refused while
+the row is stale, because names resolve only among present agents (#55); once the record
+exists, the name resolves again. Every such line **lies after the high-water mark**,
+because the high-water mark is the last line the transcript shows as delivered, and a
+stopped session delivers nothing. So each one is unread, and the wake at adoption
+(step 3) **replays it**, one line at a time, as every sleeper replay is. Lines that
+arrive while `create` runs are after `S`, so they are replayed too, by the same wake or
+by the wake their own send triggers once the record exists.
+
+**What is guaranteed.**
+- *No double run, on a condition.* `create` refuses while the row is live, while any
+  process tails the inbox, while a live session file names the conversation or (for a
+  cwd-derived id) its cwd, and while a live `claude` process holds the transcript open. After the
+  commit nothing launches Claude except the wake path, which runs A9's session-file and
+  open-transcript checks before every launch. A session that registers the id between
+  step 1's checks and the row write is caught by a plain create's own re-check under the
+  registry lock: the row is live, so the record is deleted and `create` refuses. **This
+  holds when only one session used the id and its registry row was written by
+  `session-start`, or when Claude Code drops its session file and its `tail` only after
+  its last transcript write and just before its process ends.** `session-start` writes
+  the session's own `$CLAUDE_PID`, so an exiting `claude` still reads as live. A row
+  last written by `register --pid N` or the MCP `register_agent` tool carries whatever
+  pid its caller gave (#39), which can read as stale while `claude` is still exiting;
+  for such a row the single-session case is no safer than the two-session one.
+  That exit order is not verified. If a second session sharing the id is still alive
+  after dropping both, and is not writing its transcript at that moment, every check
+  passes, and step 3's wake can launch `claude --resume` while the old process is still
+  alive (see "Not verified yet (adoption)").
+- *No message goes unseen.* Every inbox line after the high-water mark that the
+  transcript does not show as delivered is replayed. A line at or before the high-water
+  mark that the session missed while it was awake is history (A5), and `create` lists it.
+- *Not covered:* a turn the owner's stop cut off. A message that reached a turn counts as
+  read once that turn has a real assistant record, so if stopping the agent ended that
+  turn, the message is not replayed. That is decided by when the owner stops the agent,
+  not by `create`.
+
+**If `create` is interrupted**, it needs nothing beyond what a plain create already has.
+It changes nothing outside spanreed's own files, and its only writes are the record and
+the row, in that order, as in a plain create:
+- *Before the record is written:* nothing has changed. The flock goes with the process.
+  Run it again.
+- *Between the record and the row:* the stopped session's stale row is still there.
+  `list_agents` already gives any row whose id has a record that record's sleeper state,
+  and builds a row for a record that has none, so the sleeper is present, addressable,
+  and woken by mail. Only A12's row changes are missing until the row is next written.
+- *After the commit, before the wake:* the record is `asleep` with unread mail. It waits
+  for the next send or a `sleeper wake`, as any asleep sleeper does.
+
+So there is no signal handler, no handover phase in the record, and no recovery command.
+
+#### Where `read_through` starts
+
+A plain `create` starts at the end of the inbox. An adopted record starts from two
+positions:
+
+- **`S`, the inbox snapshot** taken at step 1. It bounds what can be history: nothing
+  that arrived after `S` is ever classed as history.
+- **The high-water mark (HWM)**: the **last inbox line at or before `S` that the
+  adopted session's transcript shows as delivered**, using the existing read-check (the
+  three delivered record kinds, each followed by a real turn).
+
+`read_through` is the HWM. Then:
+
+- **Lines after the HWM** follow the ordinary `first_unread_line()` rule: the first wake
+  replays every one without a delivered record, and the replay filter skips the ones
+  that have one. That includes every line after `S`, and every line that arrived after
+  the agent was stopped.
+- **Undelivered lines at or before the HWM are history, not replayed** (A5). These are
+  mail the live session missed while it was awake, before it was stopped. The usual
+  cause is the Monitor's ~3 KB batch cut (findings Test 9), which affects awake agents
+  today. Replaying them would also bring back mail from earlier conversations under the
+  same id. `create` lists them by line and `msg_id` so they can be forwarded by hand
+  (rule 7: visible).
+- **No delivery at or before `S`** in a readable transcript (a conversation that has had
+  no mail, or one just after `/clear`, which starts a new session id). The HWM would
+  then be line 0 and would replay the inbox's whole history. Instead (A4), it starts
+  after the last line, at or before `S`, that was **stamped on this host** and whose
+  `ts` is earlier than the transcript's first record. Only local lines are compared by
+  clock. A line relayed from a peer (its `from_agent` is qualified `name@host`) carries
+  the sending machine's `ts` (`bridge.py` copies it), so its clock is never compared; it
+  is placed by its position in the file, which is the order it arrived here. Mail older
+  than the conversation is history, and mail that arrived during it without being
+  delivered is replayed. A local line's `ts` is taken just before it is appended, on the
+  same clock as the transcript, so only a clock step on this machine can misplace it.
+- **Compaction** can cut the last delivered records out of the chain, exactly as in
+  #88. The HWM then falls back to an earlier line, and the lines between are replayed
+  once. That is the safe direction.
+- **A rewritten inbox** is handled as it is now: `scan_inbox` detects it and starts over
+  from line 1, which can cause duplicates but no loss.
+- **When it is computed:** once, at step 2, under the lock, against the stopped
+  session's complete transcript and `S`. A transcript that is unreadable at validation
+  refuses the adoption.
+
+#### The registry row, and what stays put
+
+At step 2 the stopped session's row is **replaced** by the sleeper row: `pid` 0,
+`pid_start` −1, the same `agent_id` and `working_dir`, and the display name from the
+record. Focus is carried over, because it describes the conversation that goes on, and
+status is cleared, as on any re-registration (A12). The inbox file, every address, and
+every peer's mirror of the id are unchanged. Peers see the same id with an `asleep`
+marker at the next registry sync. `cursors/` is not touched.
+
+**Two hazards that adoption makes likely.** Both exist for any sleeper today, but they
+are hard to reach when the sleeper's id is `agent-<name>`:
+
+- **A new session in the same directory takes the sleeper's id.** All three pilots have
+  ids derived from their cwd. Anyone who runs `claude` in `~/git/hauler` afterwards
+  mints `agent-eac78acd`, and the SessionStart hook's upsert (#16) puts that session's
+  pid on the sleeper's row. Its Monitor then tails the sleeper's inbox, mail wakes the
+  sleeper as well, and two conversations answer the same message. So (A8)
+  `session-start` and `inbox-watch` in a session without `SPANREED_SLEEPER` refuse an id
+  that a local sleeper record holds. The session stays off the bus, and its context says
+  why and how to join under another name (`SPANREED_AGENT_NAME`).
+- **A hand-run `claude --resume <id>`** of the adopted conversation, while the sleeper
+  sleeps, gives two Claude processes on one conversation once mail wakes the sleeper.
+  Owners are used to resuming these agents by hand. So (A9), before every launch, the
+  wake also refuses when any live pid's `~/.claude/sessions/<pid>.json` names the
+  record's session id, with a matching `procStart`, or when any live `claude` process
+  holds the conversation's transcript file open (named by pid in the refusal). This applies to every sleeper, works on a
+  best-effort basis (the file is internal, and a transcript is held open only while it
+  is written), and is never the only guard. Adoption runs the same checks at step 1 of
+  "The handover", along with the inbox-listener check,
+  so a second session that is **already running** when the agent is adopted is refused
+  there; A8 covers only sessions that start later.
+
+#### What changes for the adopted agent
+
+- **Its environment becomes the sleeper allowlist** ("Environment"). Anything its
+  shell gave it is gone, and in particular `SSH_AUTH_SOCK`. A repo agent that pushed
+  over ssh can no longer push from inside the sleeper. This is accepted for the pilots,
+  after checking whether they push over ssh (A10).
+- **Its permission mode is the one given at create**, on every resume, whatever the
+  conversation ran with before.
+- **Its old pane** is left as the owner left it when he stopped the agent. The agent
+  lives on in a `spanreed-<name>-<generation>` tmux session, which `sleeper attach`
+  finds.
+- **From its first wake on, it sleeps when idle**, like any sleeper.
+- **Undoing it:** `retire` the sleeper, then run `claude --resume <session-id>` by hand
+  in its cwd. For an id derived from the cwd, the resumed session mints the same id
+  again. For an id from `SPANREED_AGENT_NAME`, set the variable first.
+
+#### What adopting grants
+
+Nothing a plain `create` doesn't already grant. The creator still chooses the permission
+mode, the claude-args allowlist still applies, and `--trust` still refuses the home
+folder, all as in a plain create. Adopting a conversation that ran under
+`bypassPermissions` as an `acceptEdits` sleeper narrows its permissions, and the reverse
+widens them. Either way that is the creator's choice, as for any create. Reading a
+transcript and claiming a bus id need nothing more than running as the user, which can
+already `register --agent-id` any id. The ids and names that are already held are
+protected only from accidents, by the #80 refusals above. `create` never ends or signals
+another agent's session: stopping the agent is the owner's step (A1).
+
+#### Compatibility
+
+- **Existing records need no migration.** Their `agent_id` is `agent-<name>`, so lookups
+  by the field give today's answers. The new record field (`adopted`, below) is
+  optional, and records without it read as not adopted.
+- **An older spanreed on the same host breaks an adopted sleeper.** It derives the id
+  from the name. As a sender it does not wake the sleeper, because its `sleeper_for`
+  looks for `eac78acd.json`. As a runner it launches with only `SPANREED_AGENT_NAME`, so
+  the woken session registers as `agent-hauler`. Its `prune` drops the pid-0 row, which
+  a newer `list` rebuilds from the record. Every spanreed on the host must be upgraded
+  before anything is adopted. This is stronger than the existing rule, which only costs
+  sleepers their listing.
+- **An older binary rewriting the record** (an older runner) drops `adopted`. That field
+  is informational, so nothing breaks.
+- **Peers** see an unchanged row format.
+
+The record gains one optional field: `adopted`, which holds `at`, `from_pid` and
+`from_pid_start` (the id's row before adoption, if it had one), `inbox_snapshot` (`S`),
+and `read_through_basis` (`transcript` or `conversation_start`). It records where the
+agent came from and why it starts reading where it does. `sleeper list` shows it.
+
+#### Not verified yet (adoption)
+
+Nothing here has been built or run. To measure in the implementation PR:
+- **`claude --resume <id>` on a conversation last run interactively**, without
+  `--session-id`, in the owner's own tmux and not spanreed's, and compacted many times.
+  Test 6 measured only a conversation that spanreed started with `--session-id`.
+- **Resume with a different `--permission-mode`** from the one the conversation last
+  ran with. Test 6 passed the same mode again.
+- **Whether `--resume <id>` needs the original cwd.** The `cwd` check assumes it does.
+- **The order of Claude Code's exit**: when it removes its `sessions/<pid>.json`, ends
+  its Monitors and writes its transcript's last records, relative to the process
+  ending. The row check sees an exiting pid as alive, but the row holds only the latest
+  pid. A second session sharing the id (two sessions in one cwd) that has already
+  dropped its `tail` and its session file, but whose process is still alive, would pass
+  checks (a) to (c), and (d) too unless it is writing at that moment. **The real
+  consequence is a double run:** step 3 wakes the sleeper at once, A9's checks before
+  that launch pass for the same reasons, and `claude --resume` starts while the old
+  process is still alive. The minor consequence is that step 2 reads a transcript that
+  is not yet complete, which only lowers the high-water mark (duplicate replays, no
+  loss). If the measurement shows that order, closing the gap is a design question for
+  the owner.
+- **Whether Claude Code ends its Monitors' `tail` when it exits.** If a `tail` outlives
+  its session, check (a) refuses every adoption of that id until it is killed (safe,
+  but in the way).
+- **Whether a background shell outlives Claude's exit.** If it does, A13's warning that
+  the work was "probably cut off" is wrong for it, and it may still be running.
+- **`~/.claude/sessions/<pid>.json`**, which checks (b) and (c) read: whether its
+  `sessionId` follows `/clear` and `/resume`, and whether its `cwd` is the start
+  directory (the one the id was minted from) or follows the session. Check (c) assumes
+  the start directory. That the file is removed at exit is inferred, not observed at an
+  exit (findings.md).
+- **The background-work pairing of A13**: whether every kind of background work (a
+  background Bash, a background agent, work a subagent launches) writes a launch record
+  and a `<task-notification>` with a matching `<tool-use-id>`, and whether a launch that
+  dies with its process ever gets one. Measured so far on one coordinator transcript,
+  and the notification statuses across every project.
+- **What `claude --resume` does when the conversation is already open in another
+  process.** `claude --help` (2.1.283) says only that `--bg --resume` "starts a copy and
+  says so when the session is already running".
+- **Resuming a transcript as large as a pilot's**, in launch time and memory. That is
+  the RAM this feature exists to free.
+
 ### Commands
 
 ```
 spanreed sleeper create --name X --cwd DIR --permission-mode MODE [--model M] [--idle-timeout 15m] [--trust] [-- CLAUDE_ARGS...]
+spanreed sleeper create --name X --cwd DIR --session-id UUID [--agent-id ID] --permission-mode MODE [...]   # adopt a stopped agent; designed, not built
 spanreed sleeper list
 spanreed sleeper attach X     # tmux attach to the current session-name generation
 spanreed sleeper wake X       # by hand; the same path a message takes

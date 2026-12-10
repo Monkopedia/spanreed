@@ -219,6 +219,83 @@ Still open:
   shipped and been used. Turning it on by default would also turn on what "What turning it on
   grants" describes, for every user who runs `conjoin`.
 
+## Adopting a running agent as a sleeper (designed, not built)
+
+Design in [`architecture.md`](architecture.md#adopting-a-running-agent). The request came from
+the owner on 2026-11-25, as main-coordinator relayed it. It asks for three things: the adopted
+conversation is resumed, the bus id is kept (not shown as hex), and the handover has no double run
+and no missed mail. The design meets the first two and no missed mail. It meets no double run for
+a single session whose row was written by `session-start`, and for two sessions in one cwd only if
+Claude Code's unverified exit order holds (architecture.md, "What is guaranteed"). The design posed A1–A15. The owner answered them, one at a time, on
+2026-12-10, recorded in PR #129's comments; each is resolved below with its answer. Under A1's
+answer, A2, A14 and A15 are moot.
+
+- **A1. Which handover** (resolved: owner, 2026-12-10, PR #129 comment). **(A) refuse while the
+  session is live.** The owner stops the agent, then runs `create`. `create` refuses while the
+  id's row is live, or while any process runs the conversation or listens on or tails the id's
+  inbox (A9's checks). Not chosen: (B) the session adopts itself and a waiter at generation 0
+  takes over when it exits; (C) `create` ends the live session itself and commits (the author's
+  recommendation, with a `SIGSTOP` freeze of the Monitor, an abort path and a recovery for an
+  interrupted `create`). Under (A), `create` signals no process, so none of that machinery
+  exists.
+- **A2. Ending a live session, and what to do if it stops being idle.** Moot under A1 (owner,
+  2026-12-10, PR #129 comment): there is no `--end-session` and no Monitor freeze, so there is
+  no idle check and no abort.
+- **A3. CLI shape** (resolved: owner, 2026-12-10, PR #129 comments). First answered "both
+  forms": the explicit `--session-id` / `--agent-id` (with `--name` and `--cwd`), plus
+  `--adopt AGENT` filled in from the agent's registry row and `~/.claude/sessions/<pid>.json`.
+  **Narrowed the same day: drop `--adopt` for v1.** Under A1 the agent has exited before
+  `create` runs, Claude Code appears to delete `sessions/<pid>.json` at exit (findings.md), and
+  the registry row holds no session id, so `--adopt` had nothing to read. Only the explicit
+  flags remain. Never copy the permission mode, model or `claude_args`. `--adopt` could be added
+  later, for example by storing the session id on the registry row at session start; that is
+  not designed.
+- **A4. `read_through` when the transcript shows no delivery at all**, for example a
+  conversation just after `/clear` (resolved: owner, 2026-12-10, PR #129 comment). As
+  recommended: start after the last inbox line, up to the snapshot `S`, that was stamped on this
+  host before the conversation's first record. Lines relayed from a peer carry the sending
+  machine's clock, so they are placed by their position in the file.
+- **A5. Undelivered lines before the high-water mark** (resolved: owner, 2026-12-10, PR #129
+  comment). As recommended: treat them as history, and have `create` list them by line and
+  `msg_id`. This applies only up to the inbox snapshot `S`; a line after `S` is always replayed.
+- **A6. Waking at adoption** (resolved: owner, 2026-12-10, PR #129 comment). Yes: an adoption
+  that finds unread mail after `read_through` wakes the sleeper at once, through the ordinary
+  wake path. That is what replays mail that arrived between stopping the agent and adopting it.
+- **A7. How a woken adopted sleeper knows its id** (resolved: owner, 2026-12-10, PR #129
+  comment). A new `SPANREED_AGENT_ID`, set by the runner on every launch, outranking
+  `SPANREED_AGENT_NAME` in both `derive_agent_identity` and `session_agent_identity`.
+- **A8. A new session in the sleeper's directory takes its id** (resolved: owner, 2026-12-10,
+  PR #129 comment). As recommended: `session-start` and `inbox-watch`, in a session without
+  `SPANREED_SLEEPER`, refuse an id that a local sleeper record holds, and keep that session off
+  the bus with a message saying why.
+- **A9. A hand-run `claude --resume` of a sleeper's conversation** (resolved: owner,
+  2026-12-10, PR #129 comment). As recommended: check before each wake and at adoption, and
+  refuse. Before each wake: a live pid's `sessions/<pid>.json` names the session id, or a live
+  `claude` process holds the transcript open (added after review 6285126121, as one more best-effort
+  check of this kind). At adoption also: a process tails the id's inbox, or (cwd-derived id) a
+  live session has that cwd. Best-effort, never the only guard. Whether these together rule out
+  a double run depends on Claude Code's exit order, which is not verified (architecture.md).
+- **A10. The adopted agent loses its shell environment**, `SSH_AUTH_SOCK` included (resolved:
+  owner, 2026-12-10, PR #129 comment). Accept for the pilots. Check first whether hauler,
+  sdbus-kotlin and lsp-kotlin push over ssh.
+- **A11. Adopting over `conjoin`** (resolved: owner, 2026-12-10, PR #129 comment). Refuse in
+  v1. The owner's workflow: ssh to the agent's own host and adopt it there; `conjoin` then
+  mirrors the sleeper as usual.
+- **A12. What the replaced row keeps** (resolved: owner, 2026-12-10, PR #129 comment). Keep the
+  display name and focus, and clear the status.
+- **A13. Background work** (resolved: owner, 2026-12-10, PR #129 comment; re-posed under A1).
+  The session has already been stopped, so background work launched but never completed in its
+  transcript was probably cut off. **Warn and list each one, then continue**; no refusal. Found
+  by pairing each background launch in the adopted transcript (and its subagent transcripts)
+  with a `<task-notification>` carrying its `<tool-use-id>`. Monitor-tool launches are left
+  out, because most of their notifications carry no `<tool-use-id>`.
+- **A14. Who may run `--end-session`.** Moot under A1 (owner, 2026-12-10, PR #129 comment):
+  there is no `--end-session`, and `create` never ends another agent's session.
+- **A15. An interrupted `create`.** Moot under A1 (owner, 2026-12-10, PR #129 comment): there
+  is no freeze, abort path or handover phase to recover. An interrupted `create` is as safe as
+  a plain one: it writes the record, then the row, and a crash between the two leaves a record
+  that the registry listing already covers.
+
 ## Out-of-scope (for now)
 
 - Persistence across machine reboots
