@@ -629,7 +629,7 @@ person validates them on a Mac (below).
 | Check (as `--doctor` names it) | Linux (measured unless noted) | macOS (designed, not measured) | If it cannot answer |
 |---|---|---|---|
 | `ports` | `/proc/<pid>/fd` socket inodes against `/proc/<pid>/net/tcp`, `tcp6` | `lsof -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn`, keeping `127.0.0.1` and `[::1]` | no port: wake `off`, "port lookup failed: <reason>" |
-| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (not measured) | `lsof -F pfl <lock file>`, the `l` (lock) field for `agy`'s pid | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later, a single failed read: the event is ignored, or the ring held back |
+| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (not measured) | `lsof -F pfl <lock file>`, the `l` (lock) field for `agy`'s pid | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later: a hook ignores that event; the waker sets `blind`, "presence lock unreadable", for that cycle and does not ring |
 | `liveness` (alive, zombie, start time) | `kill(pid, 0)`; `/proc/<pid>/stat` state and field 22 (clock ticks since boot) | `kill(pid, 0)`; `sysctl` `kern.proc.pid.<pid>` through `ctypes`: `p_stat` (`SZOMB` is a zombie) and `p_starttime` (microseconds since the epoch) | see "Liveness that cannot answer" below; never a deletion |
 | `hook_start` (the hook's own start time, for its deadline) | `/proc/self/stat` field 22 | the same `sysctl` read, on its own pid | the deadline is 2.5 s from Python's start instead of 3 s from the process's |
 | `stat` (the shim's size and inode) | `stat -c '%s %i'` | `stat -f '%z %i'` | the shim `exec`s Python, which reads the inbox itself |
@@ -648,9 +648,12 @@ person validates them on a Mac (below).
   `agy`'s pid, the waker sets wake `blind` with the note "liveness unreadable" and tries again
   next cycle. For the waker's pid, the overlay reads `waker_dead` with the note "waker liveness
   unreadable". Both are not live.
-- **A row whose record is missing is not live.** If a row has a non-null `agy` field and
-  `agy/<pid>.json` does not exist or cannot be parsed, `StateStore.list_agents` overlays
-  `waker_dead` with the note "session record missing". Peers mirror it like the other overlay.
+- **A local row whose record is missing is not live.** If a local row (not a mirrored
+  `<id>@<host>` row) has a non-null `agy` field and `agy/<pid>.json` does not exist or cannot be
+  parsed, `StateStore.list_agents` overlays `waker_dead` with the note "session record
+  missing". A mirrored row has no record on the peer, since its pid is the bridge's, so the
+  overlay does not apply there: the synced `agy.wake`, which already carries the source host's
+  overlay, decides.
 - **The waker tests the lock reader at launch.** It runs the doctor's `lock_table` self-test:
   a child process takes a `flock` on a temporary file, and the reader must report it held by
   that child, then not held after release. If the test fails, the record gets
@@ -658,9 +661,6 @@ person validates them on a Mac (below).
   covers an `lsof` that answers wrongly instead of failing. `lsof`'s Darwin support may not
   report `flock` locks at all, so a blank lock field would read as "not held". That is not
   verified, and on a Mac this test is what catches it.
-- **The shim does not fork to choose its `stat`.** The launcher sets `SPANREED_AGY_STAT=gnu` or
-  `bsd` in the environment, which hooks inherit (measured on Linux), and the shim branches on
-  it. Both forms print `<size> <inode>`, the format of `.fast`.
 - **The shim does not fork to choose its `stat`.** The launcher sets `SPANREED_AGY_STAT=gnu` or
   `bsd` in the environment, which hooks inherit (measured on Linux), and the shim branches on
   it. Both forms print `<size> <inode>`, the format of `.fast`.
@@ -758,7 +758,7 @@ no longer shows runs a whole turn in it, inside the same process, and the person
 (measured). That is the split brain of antigravity-cli#1792, caused by our own stale id. So the
 waker rings only the conversation that a hook last recorded. Before each ring, it checks that
 `agy` still holds that conversation's `presence/<conversation>.lock`. The check reads
-the lock table (`lock_table` in "Linux and macOS") and never takes the lock itself. If the lock is not held, the ring is held back,
+the lock table (`lock_table` in "Linux and macOS") and never takes the lock itself. If the lock is not held, the ring is held back, wake is `held`,
 and the bus says the conversation is no longer open in this `agy` (cleared or switched) and that
 mail waits for the next prompt.
 
@@ -862,6 +862,12 @@ change to any rule below must keep all three.
      (15 s, 60 s, 240 s apart), wake is `off`.
    - **Status unreadable** (an error, a timeout or an unknown value): wake is `blind`, which is
      not `on`, so senders are told the session cannot be promised a wake (G17).
+   - **Any other read that cannot answer** (the lock table after launch, `agy`'s liveness, the
+     inbox): wake is `blind` for that cycle, with the read named, and the waker does not ring.
+     A lock table that keeps failing after the launch self-test passed, such as an `lsof` that
+     times out on every call, therefore reads `blind` for as long as it fails, never `on`.
+   - **The conversation check holds the ring** only under `held` (the lock not held, or the
+     wrong number of locks), which is not live.
    - **A broken hook** never commits, so its rings run out.
    - The other states in which mail waits are not `on` either: `starting`, `no_conversation`,
      `held`, `blind`, `stalled`, `off` and `waker_dead`. A wake value a reader does not know
@@ -1005,7 +1011,8 @@ makes has a 3 s timeout.**
 
 **If the status read fails, times out or returns a value the waker does not know (G17),** it
 cannot tell idle from running. Wake becomes `blind` until a read succeeds, and the note says
-why. While `blind`, the waker rings **without** the idle check, under the same backoff. A ring
+why. While `blind` for this cause, and only this one, the waker rings **without** the idle check,
+under the same backoff. A ring
 into a running turn is harmless (measured: it is read within the turn). Only a ring that
 **fails** (a non-200 or a timeout) counts toward the limit of 3. A 200 does not count, because
 without a status the waker cannot tell a dropped ring from a turn that is simply long. Counting
@@ -1028,17 +1035,26 @@ untested version never reads as tested. Each cycle, wake is the first of these t
    `blind` or `stalled`. Only a restart with `spanreed agy` clears it (G14).
 2. `starting`, until the launch probe has finished.
 3. `no_conversation`, while no conversation is recorded.
-4. `held`, while the recorded conversation's presence lock is not held by `agy`.
-5. `blind`, while the status cannot be read, while `agy`'s liveness cannot be read ("Linux and
-   macOS"), or after 3 cycles in a row without the record
-   lock. This includes a launch probe in which only `GetConversation` failed: wake goes from
+4. `held`, while the lock table shows the recorded conversation's presence lock not held by
+   `agy`, or shows more or fewer presence locks than the one expected (item 12 of "Not
+   verified yet").
+5. `blind`, while any read of this cycle cannot answer: the status ("status unreadable"),
+   `agy`'s liveness ("liveness unreadable"), the lock table ("presence lock unreadable"), or
+   the inbox ("inbox unreadable"); or after 3 cycles in a row without the record lock ("record
+   lock held"). This includes a launch probe in which only `GetConversation` failed: wake goes from
    `starting` to `blind`, not to the live value.
 6. `stalled`, under the rule above. With the status unreadable, step 5 applies instead, so a
    `stalled` session whose status read starts failing reads `blind`. Both are not live. The
    `RUNNING` clock restarts at the next successful read.
-7. Otherwise, the live value.
+7. Otherwise, the live value. **The live value needs every read of the cycle to have
+   answered.** No check that fails is allowed to hold back a ring while wake stays live; the
+   one tolerance is a record-lock miss, which skips at most 2 cycles (about 6 s) before step 5
+   applies.
 
-The record's `status` field is not written while wake is `blind`.
+The record's `status` field is not written while wake is `blind`. **Only a `blind` caused by the
+status alone rings** (without the idle check, below). For every other cause, the waker does not
+ring: an unreadable lock table could mean a cleared conversation, and an unreadable inbox or
+liveness leaves nothing safe to ring for. Mail waits for the hook at the next turn.
 
 **The record lock and the waker.** The waker takes `agy/<pid>.lock` only for a read-modify-write
 of the record, waiting at most 1 s. It never holds it across an HTTP call, a lock-table or port lookup, or an
@@ -1264,7 +1280,9 @@ told the session cannot be woken until the peer updates.
 | tested version, probe passed | `on` | rung |
 | untested version, probe passed | `on_untested` | rung; the note names the version |
 | port not found, token refused, or a probe check failed at launch | `off` until a restart with `spanreed agy`: the binary does not change within a process | the note names the cause; shown at the next turn |
-| the recorded conversation is no longer open (`/clear`, `/resume`) | `held` | waits until a hook records the new one, then rung |
+| the recorded conversation is no longer open (`/clear`, `/resume`), or the lock table shows more or fewer presence locks than expected | `held` | waits until a hook records the new one, then rung |
+| the lock-table read fails after the launch self-test passed | `blind`, "presence lock unreadable", each cycle it fails | not rung; delivered by the hook at the next turn where its own read works; senders told not live |
+| the waker cannot read the inbox | `blind`, "inbox unreadable" | not rung; senders told not live |
 | a ring, whatever it answered, is followed by no delivery while the conversation stays idle | the state stays; the waker rings again after 15 s, 60 s, 240 s | still past the marker; delivered by the hook at the next model call |
 | 3 rings in a row with no delivery | `off`; the note gives the last ring's answer | delivered by the hook at the next model call, however that turn starts. `off` lasts until a restart with `spanreed agy` (G14) |
 | the status read fails, times out or returns an unknown value (G17) | `blind`; the note says why | rung without the idle check; only failed rings count; senders told not live |

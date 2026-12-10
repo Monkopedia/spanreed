@@ -135,8 +135,9 @@ state changes. The states are `starting`, `no_conversation`, `on`, `on_untested`
 including one it does not know, as not live, so a state added later fails safe; `architecture.md` ("When things break: what the bus shows") says what each means for mail.
 `StateStore.list_agents` overlays `waker_dead` on read when the record's waker pid is dead,
 recycled, a zombie, or unreadable (architecture.md, "Linux and macOS") while the row's `agy` pid lives,
-and also, with the note "session record missing", when the row's `agy` field is set but its
-`agy/<pid>.json` is missing or unparseable. Since the
+and also, with the note "session record missing", when a local row's `agy` field is set but its
+`agy/<pid>.json` is missing or unparseable. Mirrored `<id>@<host>` rows are not overlaid this
+way: their synced `agy.wake` decides. Since the
 bridge pushes its registry snapshot from `list_agents`, the overlaid value is what peers mirror.
 `StateStore.delivery_verdict`, behind both the CLI `send` and the MCP `send_message`, returns
 live for such a row only when `wake` is `on` or `on_untested`. Otherwise `send` exits 3, and
