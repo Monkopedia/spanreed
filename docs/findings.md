@@ -606,6 +606,11 @@ marked *review* were measured by the reviewer of #129 in review 6061036209, thos
 *review 2* in review 6061240029, those marked *review 3* in review 6061400830, and
 those marked *review 4* in review 6061584298.
 
+Some of these (the stopped `tail`'s burst, the lock's non-re-entrancy) were looked at for a
+handover in which `create` ended the live session itself. The owner chose instead to stop the
+agent before adopting it (2026-12-10), so the design no longer relies on them; they stay here as
+observations.
+
 - **The pilots.** From the registry and `~/.claude/sessions/<pid>.json`. Each id is
   derived from its cwd, each display name is the directory's basename, and each runs
   interactively in a pane of the owner's own `claude` tmux session. Each had exactly one
@@ -660,5 +665,11 @@ those marked *review 4* in review 6061584298.
   process on a fresh fd of the same file returned `EWOULDBLOCK`, so the blocking call
   the lock uses would wait forever.
 
-Not checked: whether a session file is removed at exit, whether its `sessionId` changes
-after `/clear`, and whether its `cwd` follows the session or stays where it started.
+- **Session files appear to be removed at exit** (2026-12-10). Of the 23
+  `~/.claude/sessions/<pid>.json` files on kaladin, every one belonged to a live pid; none was
+  left for a session that had exited, on a machine where many have. Inferred, not watched at an
+  exit, and a crash may leave one behind. This is why `sleeper create --adopt` was dropped for
+  v1: once the agent is stopped, the file it would have read is gone.
+
+Not checked: whether a session file's `sessionId` changes after `/clear`, and whether its
+`cwd` follows the session or stays where it started.
