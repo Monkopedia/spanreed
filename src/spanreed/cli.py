@@ -189,6 +189,9 @@ def _cmd_list(args: argparse.Namespace) -> int:
     widening the shape would break every consumer that adding a flag spares.
     """
     store = StateStore()
+    # A crashed `spanreed agy` leaves its record and token; delete them once its
+    # agy has definitely exited (protocol.md, "agy/<pid>.json").
+    store.agy.prune_stale()
     agents = store.list_agents(include_stale=args.include_stale)
     if args.json:
         json.dump([a.model_dump(mode="json") for a in agents], sys.stdout, indent=2)
@@ -237,6 +240,11 @@ def _print_bus_report(store: StateStore, agents: list[Agent], *, include_stale: 
             print(f"         focus:       {agent.focus}")
         if agent.status:
             print(f"         status:      {agent.status}")
+        if agent.agy is not None:
+            live = "live" if agent.agy.live else "NOT live: mail waits for its next turn"
+            print(f"         agy wake:    {agent.agy.wake} ({live})")
+            if agent.agy.note:
+                print(f"         agy note:    {agent.agy.note}")
         print(
             f"         last_seen:   {agent.last_seen.isoformat()} ({format_age(agent.last_seen)})"
         )
@@ -835,6 +843,16 @@ def _cmd_codex(args: argparse.Namespace) -> int:
     return worker.serve()
 
 
+def _cmd_agy(args: argparse.Namespace) -> int:
+    """Run an interactive Antigravity CLI session on the bus (#140)."""
+    from spanreed.agy_launcher import run as run_agy
+
+    agy_args: list[str] = list(args.agy_args)
+    if agy_args[:1] == ["--"]:
+        agy_args = agy_args[1:]
+    return run_agy(name=args.name, agy_args=agy_args)
+
+
 def _cmd_session_start(_args: argparse.Namespace) -> int:
     """Register this session and emit the SessionStart hook output to stdout."""
     agent_id, name = derive_agent_identity()
@@ -1247,6 +1265,19 @@ def build_parser() -> argparse.ArgumentParser:
         "machine: it is designed so one pasted file answers every question.",
     )
 
+    p_agy = sub.add_parser(
+        "agy",
+        help="Run an interactive Antigravity CLI (agy) session on the bus",
+        description=(
+            "Register agent-<N> and exec agy with the session's token. Arguments after "
+            "`--` go to agy verbatim. See docs/architecture.md, 'Antigravity sessions'."
+        ),
+    )
+    p_agy.add_argument(
+        "--name", help="Display name N; the id is agent-<N> (default: agy-<basename of cwd>)"
+    )
+    p_agy.add_argument("agy_args", nargs=argparse.REMAINDER, help="-- AGY_ARGS...")
+
     p_conjoin = sub.add_parser(
         "conjoin", help="Conjoin this bus to a peer host's bus over a persistent SSH bridge"
     )
@@ -1392,6 +1423,7 @@ _DISPATCH = {
     "activity-log": _cmd_activity_log,
     "log": _cmd_log,
     "codex": _cmd_codex,
+    "agy": _cmd_agy,
     "conjoin": _cmd_conjoin,
     "sleeper": _cmd_sleeper,
 }

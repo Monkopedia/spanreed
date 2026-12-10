@@ -68,6 +68,27 @@ def validate_agent_id(agent_id: str, *, qualified_ok: bool = True) -> str:
     return agent_id
 
 
+AGY_LIVE_WAKES = frozenset({"on", "on_untested"})
+"""The only ``agy.wake`` values a reader treats as live. Any other value, including
+one this binary does not know, is not live, so a state added later fails safe."""
+
+
+class AgyRow(BaseModel):
+    """An Antigravity session's wake state on its registry row (#140).
+
+    ``wake`` is a plain string, not a closed set: a newer peer may send a state
+    this binary does not know, and that must parse and read as not live
+    (``docs/protocol.md``, ``registry.json``).
+    """
+
+    wake: str
+    note: str | None = None
+
+    @property
+    def live(self) -> bool:
+        return self.wake in AGY_LIVE_WAKES
+
+
 class Agent(BaseModel):
     """An agent currently registered on the bus."""
 
@@ -125,6 +146,13 @@ class Agent(BaseModel):
     or ``pid``, decides presence: an asleep sleeper has no process. The field
     exists so a ``conjoin`` peer, which cannot read the record, can show the
     state. An older binary ignores it.
+    """
+
+    agy: AgyRow | None = None
+    """Set only on an Antigravity session's row (``spanreed agy``): its wake state
+    and a note. Written by the session's waker; :meth:`StateStore.list_agents`
+    overlays ``waker_dead`` on read when the waker is gone or the session record
+    is missing. Only ``on`` and ``on_untested`` are live (:data:`AGY_LIVE_WAKES`).
     """
 
 

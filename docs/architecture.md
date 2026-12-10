@@ -469,7 +469,12 @@ Resolved since:
 
 ## Antigravity sessions
 
-**Designed, not built** ([#140](https://github.com/Monkopedia/spanreed/issues/140)). An
+**Being built, in stages** ([#140](https://github.com/Monkopedia/spanreed/issues/140)). **Built:**
+the launcher up to the `exec` except the waker, the session record and token, the identity rule
+(`SPANREED_AGY_SESSION`), the registry row's `agy` field with the `waker_dead` overlay, peers'
+copies of it, `delivery_verdict`, and stale-record cleanup. **Not built yet:** the plugin and its
+hooks, and the waker with its probe and `--doctor`. Until the waker exists, every session's row
+reads `waker_dead` ("no waker recorded"), so senders are told it will not be woken. An
 **Antigravity session** is an interactive Antigravity CLI (`agy`) session with a person sitting in
 it, on the bus the way a Claude session is: registered, using the bus's MCP tools, and **woken when
 mail arrives while it is idle**. Claude gets that last property from the inbox Monitor, and `agy`
@@ -593,7 +598,7 @@ not put on the bus (see "The plugin").
   kept out of the session record so that the record can be printed (`--doctor`, `list --json`)
   without leaking it.
 - **Never logged**, in any form, as for a Codex worker's credentials.
-- **Deleted by the waker when `agy` exits**, with the record and its lock. A token left by a crash is removed by the next
+- **Deleted by the waker when `agy` exits**, with the record, its lock and `.fast`. A token left by a crash is removed by the next
   `spanreed agy` or `spanreed list`, which find its record stale by pid and start time. A stale
   token opens nothing: the server that accepted it is gone.
 - **`agy` keeps it to itself** (measured): it was not in a hook's environment, nor in the

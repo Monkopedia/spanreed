@@ -23,14 +23,14 @@ sleeper-ops/out/<peer>/ requests this host's CLI has asked a peer to run (#86)
 sleeper-ops/in/<peer>/  one idempotency record per request a peer asked this host to run (#86),
                         and .lock, the flock every change to those records is made under
 logs/sleeper-ops.jsonl  audit log of every remote sleeper operation this host received (#86)
-agy/<pid>.json          one record per `spanreed agy` session (#140; designed, not built)
+agy/<pid>.json          one record per `spanreed agy` session (#140; built, without the waker yet)
 agy/<pid>.token         that session's CSRF token; deleted when agy exits
 agy/<pid>.lock          that session's flock; every write to its record is made under it
 agy/<pid>.fast          "<offset> <inode>" from the record's inbox_size_seen, for the shim; empty while a notice is pending
 agy/<pid>.log           that session's waker log. Never the token.
 ```
 
-`agy/` belongs to Antigravity sessions (designed, not built; see
+`agy/` belongs to Antigravity sessions (being built in stages, #140; see
 [`architecture.md`](architecture.md#antigravity-sessions) and "`agy/<pid>.json`" below). It
 falls under the owner-only rule like everything else here, and for the token file that rule is
 what keeps another local user out of the session.
@@ -128,7 +128,7 @@ Rewritten atomically on every change. `focus` and `status` are omitted/`null` wh
 **local** sleeper it is overwritten from the sleeper record on every read, so what is on disk is
 only what the last writer saw. The record decides.
 
-`agy` is `null` except on an Antigravity session's row (designed, not built, #140), where it
+`agy` is `null` except on an Antigravity session's row (built, #140; the waker that updates it is not built yet), where it
 is `{"wake": "<state>", "note": "<sentence or null>"}`. The session's waker writes it when the
 state changes. The states are `starting`, `no_conversation`, `on`, `on_untested`, `held`, `blind`,
 `stalled` and `off`. Only `on` and `on_untested` are live: a reader treats any other value,
@@ -254,7 +254,7 @@ The field that matters is `last_registry_at`. `null` means this host has **never
 
 ### `agy/<pid>.json` — Antigravity session records
 
-*Designed, not built* (#140; [`architecture.md`](architecture.md#antigravity-sessions)). One
+*Built, except the parts the hooks and the waker write* (#140, stage 1; [`architecture.md`](architecture.md#antigravity-sessions)). One
 record per `spanreed agy` launch. `<pid>` is the launcher's pid, which becomes `agy`'s at the
 `exec`. The launcher writes the record, the waker and the plugin's hooks update it, and each
 write is atomic (temp file, then rename) under `agy/<pid>.lock`.
@@ -302,8 +302,8 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   `waker_pid_start` are written and compared in one form per platform: `/proc/<pid>/stat` field
   22 on Linux, `kinfo_proc.p_starttime` from `sysctl` on macOS. The registry row's own
   `pid_start` stays under the bus-wide rule ("Liveness", `null` on macOS).
-  The waker deletes the record, the token and the lock when `agy` has exited. A stale set left by a
-  crash is deleted by the next `spanreed agy` or `spanreed list`. The log is kept.
+  The waker deletes the record, the token, the lock and `.fast` when `agy` has exited. A stale set
+  left by a crash is deleted by the next `spanreed agy` or `spanreed list` (built). The log is kept.
 - `lock_table` is `available` or `unavailable: <reason>`, set by the waker at launch from its
   lock-reader self-test, in the same write that sets `wake` to `off` when unavailable. Only
   this field, never a hook's own failed read, switches the hooks to the conversation-id
@@ -504,7 +504,7 @@ Agents are addressed by `agent_id`. An id is **minted** from the directory a ses
 - Default: `agent_id = "agent-" + sha256(absolute_cwd)[:8]`. Display name = basename of cwd.
 - Override: `SPANREED_AGENT_NAME` env var → `agent_id = "agent-<name>"`, display name = `<name>`. The resulting id must be legal (see **Agent id syntax** below); an override containing `@`, `/`, or a space is refused at derivation rather than producing an id that later misroutes.
 
-**Designed, not built (Antigravity sessions, G12 in `open-questions.md`):** `SPANREED_AGY_SESSION=<pid>`
+**Built (Antigravity sessions, #140; G12 in `open-questions.md`):** `SPANREED_AGY_SESSION=<pid>`
 comes before every other rule, in both `derive_agent_identity` and `session_agent_identity`, but
 **only when `<pid>` is the caller's parent** (`os.getppid()`) and `agy/<pid>.json` exists and is
 live. Then the id is that record's `agent_id`. `spanreed agy` sets the variable, and not
@@ -514,7 +514,7 @@ The plugin's hooks and MCP server are children of `agy` and pass the parent chec
 started under `agy` does not, and nor does a command the agent runs in its shell, which resolves
 as an unanchored caller.
 
-**Designed, not built (Antigravity sessions, G13):** the launcher also sets `SPANREED_AGY_STAT`
+**Built (Antigravity sessions, #140; G13):** the launcher also sets `SPANREED_AGY_STAT`
 to `gnu` (Linux) or `bsd` (macOS). Only the PreInvocation shim reads it, to choose its `stat`
 form without forking; it carries no identity.
 
@@ -532,7 +532,7 @@ Re-deriving from the cwd is only correct while the session stands where it start
 
 So identity is resolved against the session, in this order:
 
-1. `SPANREED_AGENT_NAME`, if set — an explicit override outranks everything. (Designed, not built: `SPANREED_AGENT_ID`, when set, outranks it here too; see the override above. Also designed, not built: `SPANREED_AGY_SESSION` outranks both, but only when its pid is the caller's parent and has a live `agy/<pid>.json`, whose `agent_id` is then the answer; see the Antigravity paragraph under "Minting".)
+1. `SPANREED_AGENT_NAME`, if set — an explicit override outranks everything. (Designed, not built: `SPANREED_AGENT_ID`, when set, outranks it here too; see the override above. Built (#140): `SPANREED_AGY_SESSION` outranks both, but only when its pid is the caller's parent and has a live `agy/<pid>.json`, whose `agent_id` is then the answer; see the Antigravity paragraph under "Minting".)
 2. The registry entry whose `pid` is `$CLAUDE_PID`, if exactly one **live** entry matches. A session's *own* entry records that value (see "What `pid` means" below), which is what makes the lookup work. Not every writer does (the table in "What `pid` means" lists each one that does not), so this is a lookup that usually succeeds, not an invariant the store guarantees. A `$CLAUDE_PID` that is not a positive integer written in decimal digits matches nothing, `0` included: an asleep sleeper's row carries `pid` 0 by design (see `registry.json` above), so an anchor of 0 would otherwise adopt that sleeper's identity.
 3. Otherwise, the cwd derivation above. This is the path for a human running `spanreed` at a terminal, who has no session to belong to; it is also what a session gets before its hook has run.
 
@@ -575,7 +575,7 @@ Pid 1 is anchored and is recorded as given, but liveness reads the row as stale 
 | mirrored `<id>@<host>` (the bridge) | **no**: a remote agent's | the bridge's pid | the bridge's pid | the remote pid means nothing locally. The bridge's liveness is that row's liveness (see "Mirrored registry entries"). |
 | a sleeper's row while asleep (`create_sleeper`) | **no session exists** | `0` | `0` | an asleep sleeper has no process, and its record decides presence (see `registry.json` above). This is why an anchor of `0` must match nothing. When it wakes, its Claude's `session-start` writes the row under the first row of this table. |
 | a Codex worker (`spanreed codex`) | **no Claude session**: the worker process is the agent | `os.getpid()` | `os.getpid()` | the worker's liveness is the row's. |
-| an Antigravity session (`spanreed agy`; designed, not built) | **no Claude session**: the `agy` process is the agent | `os.getpid()` before the `exec` | `os.getpid()` before the `exec` | `exec` keeps the pid and the start time, so this is the `agy` process. Its liveness is the row's. The plugin's hooks never write the row. |
+| an Antigravity session (`spanreed agy`; #140) | **no Claude session**: the `agy` process is the agent | `os.getpid()` before the `exec` | `os.getpid()` before the `exec` | `exec` keeps the pid and the start time, so this is the `agy` process. Its liveness is the row's. The plugin's hooks never write the row. |
 | the MCP `register_agent` tool | **open: [#39](https://github.com/Monkopedia/spanreed/issues/39)** | the caller's `pid`, unchecked | the caller's `pid`, unchecked | MCP server processes receive no `$CLAUDE_PID`, so the tool cannot apply the invariant. Whether it should anchor on `getppid()` at server start or require an explicit pid is #39, which is undecided. This row records current behaviour, not a decision. |
 
 `tests/unit/test_pid_invariant.py` runs every row under every anchor state (unset, `770001`, `0`, `-1`, `²`, `1`). A change to any row changes a case there, and the two belong in the same commit.
@@ -638,7 +638,7 @@ The `spanreed` CLI wraps the same operations for shell/script use and is what th
 | `spanreed sleeper attach N` | `tmux attach` to the sleeper's current session, whatever its generation |
 | `spanreed sleeper create\|list\|wake\|sleep\|retire --host PEER ... [--timeout S]` | *Built (#86); not yet run between real hosts.* Run the operation on a conjoined peer, through this host's bridge to it. Arguments are sent as typed and validated again by the peer; `create --cwd` must be absolute or start with `~`. `--timeout` is at most 600 s and is also the request's lifetime: it is never sent or resent after it. Output is the peer's, each line prefixed `[PEER] `. Exit 0 ok; 1 it ran on the peer and failed; 2 nothing was run (no bridge, a bridge or peer too old, bad argument, timed out before sending, expired); 3 sent, outcome unknown; 4 refused by the peer. A reply this host cannot read is never exit 0. `attach --host` prints the ssh command to run instead (exit 2). The rest of the behaviour is in `architecture.md`, "The commands" |
 | `spanreed sleeper remote-access show\|on\|off` | *Built (#86).* One switch per machine, off by default: while on, every conjoined peer may manage this host's sleepers, which lets it **run commands as this user**: roughly the access ssh gives, but in both directions, and transitive, since conjoining with someone trusts their entire bus and network (see `architecture.md`, "What turning it on grants"). `on` refuses unless stdin is a TTY and this host's label is typed back, a guard against accidents, not against agents, since any process running as the user can write the `config.json` key itself. It records `PATH` for remote creates. Read per request |
-| `spanreed agy [--name N] [-- AGY_ARGS...]` | *Designed, not built (#140).* Run an interactive Antigravity CLI session on the bus. It checks `agy --version` against the tested list (an untested version gets a warning, never a refusal), registers `agent-<N>` (`--name` defaults to `agy-<basename of cwd>`; refused while a live row holds the id under another pid), writes a token and a session record under `agy/`, double-forks the waker, and `exec`s `agy` with `ANTIGRAVITY_SERVER_CSRF_TOKEN` and `SPANREED_AGY_SESSION` set. Arguments after `--` go to `agy` verbatim. The waker rings the session with a doorbell when mail arrives. See `architecture.md`, "Antigravity sessions" |
+| `spanreed agy [--name N] [-- AGY_ARGS...]` | *Built without the waker (#140, stage 1): it does everything below except fork the waker, so no session is woken yet and every row reads `waker_dead`.* Run an interactive Antigravity CLI session on the bus. It checks `agy --version` against the tested list (an untested version gets a warning, never a refusal), registers `agent-<N>` (`--name` defaults to `agy-<basename of cwd>`; refused while a live row holds the id under another pid), writes a token and a session record under `agy/`, double-forks the waker, and `exec`s `agy` with `ANTIGRAVITY_SERVER_CSRF_TOKEN` and `SPANREED_AGY_SESSION` set. Arguments after `--` go to `agy` verbatim. The waker rings the session with a doorbell when mail arrives. See `architecture.md`, "Antigravity sessions" |
 | `spanreed agy --doctor [--pid P]` | *Designed, not built.* Run the version check, the plugin check and the behavioural probe against a throwaway `agy` started with no prompt (no model call), or against running session `P`. Also runs the platform checks `ports`, `lock_table`, `liveness`, `hook_start` and `stat` (architecture.md, "Linux and macOS"), the validation path on macOS. Prints each check by name with pass or fail and what it means |
 | `spanreed agy-hook session-start\|stop\|pre-invocation` | *Designed, not built.* Plumbing for the spanreed plugin's `agy` hooks. Not for people |
 | `spanreed conjoin HOST` | Bridge this bus to a peer's over a persistent SSH pipe (`--serve` is the remote plumbing end) |

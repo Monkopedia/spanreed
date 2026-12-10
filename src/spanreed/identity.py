@@ -35,7 +35,13 @@ def derive_agent_identity(working_dir: Path | None = None) -> tuple[str, str]:
 
     Single-session-per-cwd is the documented v1 assumption; override the env
     var if you need multiple sessions in the same directory to be distinct.
+
+    ``SPANREED_AGY_SESSION`` comes before both, but only for a child of that
+    ``agy`` session (:func:`agy_session_identity`).
     """
+    agy = agy_session_identity()
+    if agy is not None:
+        return agy
     override = os.environ.get("SPANREED_AGENT_NAME")
     if override:
         return validate_agent_id(f"agent-{override}", qualified_ok=False), override
@@ -74,7 +80,9 @@ def session_agent_identity(
 
     Precedence:
 
-    1. ``SPANREED_AGENT_NAME`` — an explicit override outranks everything.
+    0. ``SPANREED_AGY_SESSION``, only for a child of that ``agy`` session
+       (:func:`agy_session_identity`).
+    1. ``SPANREED_AGENT_NAME`` — an explicit override outranks everything else.
     2. A registry entry whose ``pid`` is ``$CLAUDE_PID`` — this session's
        registered identity, wherever it happens to be standing.
     3. Otherwise :func:`derive_agent_identity` — a human at a terminal has no
@@ -85,6 +93,9 @@ def session_agent_identity(
     print it to stderr: silently doing the right thing would leave an agent
     still believing the id it read from ``pwd``.
     """
+    agy = agy_session_identity()
+    if agy is not None:
+        return agy[0], agy[1], None
     override = os.environ.get("SPANREED_AGENT_NAME")
     if override:
         return validate_agent_id(f"agent-{override}", qualified_ok=False), override, None
@@ -127,6 +138,37 @@ def session_agent_identity(
             " alone. See issue #31."
         )
     return agent.agent_id, agent.name, warning
+
+
+def agy_session_identity() -> tuple[str, str] | None:
+    """``(agent_id, name)`` of the Antigravity session this process is a child of, if any.
+
+    ``SPANREED_AGY_SESSION=<pid>`` counts only when ``<pid>`` is this process's
+    **parent** and ``agy/<pid>.json`` exists and has not definitely exited
+    (``docs/protocol.md``, "Minting"; G12). The variable is inherited by every
+    process under ``agy``, so without the parent check a ``claude`` the agent
+    starts from its shell would take the session's id and, through
+    ``session-start``'s unconditional upsert (#123), its row. The plugin's hooks
+    and MCP server are ``agy``'s children and pass; a command the agent runs in
+    its shell has a shell for a parent and does not.
+
+    The display name is the id without ``agent-``: ``spanreed agy --name N``
+    registers ``agent-<N>`` as ``<N>``.
+    """
+    raw = os.environ.get("SPANREED_AGY_SESSION")
+    if not raw or not raw.isdecimal():
+        return None
+    pid = int(raw)
+    if pid <= 1 or pid != os.getppid():
+        return None
+    # Imported here for the same reason as in _claude_pid_agent.
+    from spanreed.agy_record import AgyDir, record_is_stale
+    from spanreed.store import default_state_root
+
+    record = AgyDir(default_state_root() / "agy").read(pid)
+    if record is None or record_is_stale(record):
+        return None
+    return record.agent_id, record.agent_id.removeprefix("agent-")
 
 
 def _claude_pid_agent() -> Agent | None:
