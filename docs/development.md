@@ -64,6 +64,10 @@ plugin version and reports "up to date" — it never re-pulls the plugin files.
 A unit test (`test_plugin_version_matches_pyproject`) and the release workflow
 both assert these match, so a half-bump fails `make check` / the tagged build.
 
+The release workflow also runs the same checks as CI (`ruff format --check`,
+`ruff check`, `pyright`, `pytest`) before it builds and publishes, so a tag on a
+commit with failing checks fails the job instead of reaching PyPI.
+
 To cut a release:
 
 ```bash

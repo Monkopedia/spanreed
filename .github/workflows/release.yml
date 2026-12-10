@@ -18,6 +18,9 @@ jobs:
         with:
           enable-cache: true
 
+      - name: Sync dependencies
+        run: uv sync --frozen
+
       - name: Verify tag matches pyproject and plugin versions
         run: |
           tag="${GITHUB_REF_NAME#v}"
@@ -31,6 +34,20 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match plugin.json version $plugin (Claude /plugin update keys off this)"
             exit 1
           fi
+
+      # Same checks as ci.yml. A tag can point at any commit, and main has no
+      # branch protection, so CI passing is not guaranteed for what gets tagged.
+      - name: Format check
+        run: uv run ruff format --check
+
+      - name: Lint
+        run: uv run ruff check
+
+      - name: Type check
+        run: uv run pyright
+
+      - name: Test
+        run: uv run pytest
 
       - name: Build
         run: uv build
