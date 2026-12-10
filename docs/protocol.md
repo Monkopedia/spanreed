@@ -23,7 +23,17 @@ sleeper-ops/out/<peer>/ requests this host's CLI has asked a peer to run (#86)
 sleeper-ops/in/<peer>/  one idempotency record per request a peer asked this host to run (#86),
                         and .lock, the flock every change to those records is made under
 logs/sleeper-ops.jsonl  audit log of every remote sleeper operation this host received (#86)
+agy/<pid>.json          one record per `spanreed agy` session (#140; designed, not built)
+agy/<pid>.token         that session's CSRF token; deleted when agy exits
+agy/<pid>.lock          that session's flock; every write to its record is made under it
+agy/<pid>.fast          "<offset> <inode>" from the record's inbox_size_seen, for the shim; empty while a notice is pending
+agy/<pid>.log           that session's waker log. Never the token.
 ```
+
+`agy/` belongs to Antigravity sessions (designed, not built; see
+[`architecture.md`](architecture.md#antigravity-sessions) and "`agy/<pid>.json`" below). It
+falls under the owner-only rule like everything else here, and for the token file that rule is
+what keeps another local user out of the session.
 
 `sleepers/<name>.json` is the record whose fields `architecture.md` lists under "The sleeper
 record". It is written atomically (temp file, then rename) under `<name>.lock`. Its lock file
@@ -105,7 +115,8 @@ has to create a missing ancestor itself, it creates it `0700`.
       "last_seen": "2026-05-17T15:00:00Z",
       "focus": "...",
       "status": "working",
-      "sleeper": null
+      "sleeper": null,
+      "agy": null
     }
   ]
 }
@@ -116,6 +127,25 @@ Rewritten atomically on every change. `focus` and `status` are omitted/`null` wh
 `sleeper` is `null` except on a sleeper's row, where it is `asleep`, `awake` or `sleeping`. For a
 **local** sleeper it is overwritten from the sleeper record on every read, so what is on disk is
 only what the last writer saw. The record decides.
+
+`agy` is `null` except on an Antigravity session's row (designed, not built, #140), where it
+is `{"wake": "<state>", "note": "<sentence or null>"}`. The session's waker writes it when the
+state changes. The states are `starting`, `no_conversation`, `on`, `on_untested`, `held`, `blind`,
+`stalled` and `off`. Only `on` and `on_untested` are live: a reader treats any other value,
+including one it does not know, as not live, so a state added later fails safe; `architecture.md` ("When things break: what the bus shows") says what each means for mail.
+`StateStore.list_agents` overlays `waker_dead` on read when the record's waker pid is dead,
+recycled, a zombie, or unreadable (architecture.md, "Linux and macOS") while the row's `agy` pid lives,
+and also, with the note "session record missing", when a local row's `agy` field is set but its
+`agy/<pid>.json` is missing or unparseable. Mirrored `<id>@<host>` rows are not overlaid this
+way: their synced `agy.wake` decides. Since the
+bridge pushes its registry snapshot from `list_agents`, the overlaid value is what peers mirror.
+`StateStore.delivery_verdict`, behind both the CLI `send` and the MCP `send_message`, returns
+live for such a row only when `wake` is `on` or `on_untested`. Otherwise `send` exits 3, and
+`send_message` returns `delivered_to_live_session: false`, with the note in the reason. For a
+mirrored `<id>@<host>` agy row with its link attached, the mirrored `agy.wake` decides in the same
+way. **An older peer ignores the field** (the `Agent` model does not forbid unknown fields), so
+it mirrors the row as an ordinary live session and tells its senders "live" even when the wake
+is off.
 
 **A local sleeper is present while its record exists, whatever its `pid`.** An asleep sleeper has
 no process; its row carries `pid` 0, which is never alive (`kill(0, 0)` would signal our own
@@ -221,6 +251,131 @@ The field that matters is `last_registry_at`. `null` means this host has **never
 | attached, `last_registry_agents` 0 | the peer answered and has nothing live | fix the peer's own agents; `peer_registry_rows`/`peer_stale_rows` say whether they exist but fail its liveness check |
 
 `peer_registry_rows` / `peer_stale_rows` are `null` from a peer running a `spanreed` older than this scheme — `null` means "that peer cannot tell us", which is distinct from `0`.
+
+### `agy/<pid>.json` — Antigravity session records
+
+*Designed, not built* (#140; [`architecture.md`](architecture.md#antigravity-sessions)). One
+record per `spanreed agy` launch. `<pid>` is the launcher's pid, which becomes `agy`'s at the
+`exec`. The launcher writes the record, the waker and the plugin's hooks update it, and each
+write is atomic (temp file, then rename) under `agy/<pid>.lock`.
+
+```json
+{
+  "pid": 2009701,
+  "pid_start": 8675309,
+  "agent_id": "agent-agy-spanreed",
+  "cwd": "/home/me/git/spanreed",
+  "started_at": "2026-12-10T19:57:16Z",
+  "agy_path": "/home/me/.local/bin/agy",
+  "agy_version": "1.5.28",
+  "version_tested": true,
+  "waker_pid": 2009702,
+  "waker_pid_start": 8675310,
+  "port": 35535,
+  "probe": {"heartbeat": "pass", "token_enforced": "pass", "send_method": "pass",
+            "send_fields": "pass", "get_conversation": "pass"},
+  "wake": "on",
+  "lock_table": "available",
+  "running_since": null,
+  "note": null,
+  "conversation_id": "b9433e85-5a8e-420a-9036-db1f736bf839",
+  "conversation_seen_at": "2026-12-10T19:58:03Z",
+  "conversation_seen_by": "SessionStart",
+  "announced_through": "<msg_id or null>",
+  "notice_pending": {"through": "<msg_id>", "invocation_num": 3,
+                     "conversation_id": "b9433e85-5a8e-420a-9036-db1f736bf839"},
+  "inbox_size_seen": {"offset": 48213, "inode": 1835121},
+  "rings_undelivered": 0,
+  "last_ring_at": "2026-12-10T19:58:49Z"
+}
+```
+
+- **The token is never in this file.** It is in `agy/<pid>.token`, alone, mode `0600`, so the
+  record can be printed. Nothing logs either.
+- **Keyed by pid, not by conversation.** The conversation in one `agy` process changes with
+  `/clear` and `/resume`, and none exists before the first prompt (findings.md, Test 15). So the
+  conversation is a field that the hooks rewrite. The pid and its start time are what stay fixed
+  for the session's life.
+- **Stale** only on a definite answer: `kill(pid, 0)` reports no such process, or `pid_start` is
+  read and does not match. A liveness read that cannot answer never makes the record stale, and
+  nothing is deleted on it (architecture.md, "Linux and macOS"). `pid_start` and
+  `waker_pid_start` are written and compared in one form per platform: `/proc/<pid>/stat` field
+  22 on Linux, `kinfo_proc.p_starttime` from `sysctl` on macOS. The registry row's own
+  `pid_start` stays under the bus-wide rule ("Liveness", `null` on macOS).
+  The waker deletes the record, the token and the lock when `agy` has exited. A stale set left by a
+  crash is deleted by the next `spanreed agy` or `spanreed list`. The log is kept.
+- `lock_table` is `available` or `unavailable: <reason>`, set by the waker at launch from its
+  lock-reader self-test, in the same write that sets `wake` to `off` when unavailable. Only
+  this field, never a hook's own failed read, switches the hooks to the conversation-id
+  fallback.
+- `port`, `probe` and `conversation_*` are `null` until known. `probe` records each check as
+  `pass` or as the reason it failed (architecture.md, "Version policy").
+- `announced_through` is the committed delivery marker: the last inbox `msg_id` that a hook
+  injected as a notice into a model call that is **known to have run**. It is the only record of
+  delivery. After the launcher's first value, only the hooks write it, and a ring never moves it
+  (`architecture.md`, "Delivery"). It is not a read cursor: the agent reads with `recv_messages`
+  as it chooses. The launcher sets it to the inbox's last `msg_id` **before** it writes the
+  registry row, so pre-launch mail is not replayed and nothing that arrives before the waker's
+  first read is missed. `null` means the inbox was empty at launch, so every line is new. A
+  `msg_id` no longer in the inbox also means every line is new.
+- `notice_pending` is the notice the PreInvocation hook last injected and has not yet seen run:
+  its last line (`through`), its call's `invocation_num`, and the `conversation_id` it went to.
+  The hook records it only after it has printed and flushed the notice, and only while its 3 s
+  deadline, counted from the process's start, has not passed. Only events from that
+  conversation settle it, and the hook writes a settlement at once, before it reads the inbox. A PreInvocation with a higher
+  `invocationNum`, or Stop with `NO_TOOL_CALL`, commits it (`announced_through` = `through`).
+  Stop with any other reason, a PreInvocation with any other `invocationNum` (0, equal, or
+  lower), or a change of the recorded conversation, rolls it back: it is set to `null`, and so is
+  `inbox_size_seen`. Events from a conversation that is neither the recorded one nor the newly
+  open one are ignored (`architecture.md`, "The conversation rule"), except that an ignored
+  event from the pending notice's own conversation that would roll it back (`invocationNum` 0,
+  or Stop with any reason but `NO_TOOL_CALL`) still does. The launcher sets it to
+  `null`. The waker counts pending lines as undelivered.
+- `inbox_size_seen` is `{"offset": <bytes>, "inode": <n>}`: the byte offset just past the last
+  complete line the hook **read** when it last brought the marker, committed or pending, to that
+  point, taken from that read and never from a later `stat`, and the inbox's inode at the time.
+  It is written only in that same record write. A rollback sets it to `null`, and so does the
+  launcher. The Python hook exits early only when `notice_pending` is `null`, `inbox_size_seen`
+  is not `null`, and the inbox's current size and inode equal it.
+- `.fast` holds `<offset> <inode>` for the shim, in the format `stat -c '%s %i'` (Linux) and
+  `stat -f '%z %i'` (macOS) both print. Before
+  any record write that sets `notice_pending` or sets `inbox_size_seen` to `null`, `.fast` is
+  emptied. It is written only after a record write that leaves `notice_pending` `null` and
+  `inbox_size_seen` set. A crash between those two writes leaves an older, smaller value, which
+  an append-only file never matches again. The shim skips only when it matches
+  (`architecture.md`, "Invariants", 3).
+- `rings_undelivered` counts rings sent since the count last went back to 0, whatever they
+  answered. It goes back to 0 when a hook commits, and whenever a writer sees nothing past the
+  marker and nothing pending. At 3, the waker sets `wake` to `off` (G14). `last_ring_at` is when
+  the last ring went out, which the waker's backoff (15 s, 60 s, 240 s) counts from.
+  While `wake` is `blind`, a ring that got 200 is not counted; only a non-200 or a timeout is
+  (G17).
+- **Every write to this record**, by any writer, is a read-modify-write of the whole record under
+  `agy/<pid>.lock`, then an atomic rename. The hooks wait at most 2 s for the lock, then output
+  `{}` and change nothing. The waker waits at most 1 s and skips that cycle. After 3 misses in a
+  row it sets `wake` to `blind`. A hook never runs past 4.5 s from its start, and the waker
+  never runs a cycle past 15 s; both bounds, and what happens at each, are in
+  `architecture.md` ("Invariants", 2, and "Committing a notice").
+- `wake` is chosen each cycle by the order in `architecture.md` ("How wake is chosen"). Every
+  return to a live state is derived from `version_tested` and `probe`, which do not change
+  within a process, so no earlier state is stored. `off` is terminal for the process.
+- `running_since` is when the waker first read `RUNNING` in the current run of such reads, and
+  `null` otherwise. `stalled` is set 10 minutes after the later of `running_since` and the
+  arrival of the oldest line past `announced_through`, pending lines included (G18). The waker
+  owns it. While the waker cannot take the record lock, the `blind` it reports ("record lock
+  held") is written to the registry row only.
+- `waker_pid` / `waker_pid_start` are the double-forked waker's, recorded by the launcher.
+
+**The wake call** that the waker sends, and the probe calls, are specified in `architecture.md`
+("Delivery", "Version policy"). They are `agy`'s undocumented API, not spanreed's wire format,
+so they are not restated here. The doorbell text is for the model to read, and nothing parses
+it.
+
+**Hooks.** The plugin's `hooks.json` runs `spanreed agy-hook session-start|stop` and, for
+PreInvocation, a POSIX `sh` shim that reads `agy/<pid>.fast` and either prints `{}` or `exec`s
+`spanreed agy-hook pre-invocation` (G16). Each is a single simple command. Each reads `agy`'s hook JSON on stdin and writes `{}` or
+`{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}` to stdout. `agy` parses that
+output strictly (protojson), so no other key may appear.
 
 ## MCP tool surface
 
@@ -349,6 +504,20 @@ Agents are addressed by `agent_id`. An id is **minted** from the directory a ses
 - Default: `agent_id = "agent-" + sha256(absolute_cwd)[:8]`. Display name = basename of cwd.
 - Override: `SPANREED_AGENT_NAME` env var → `agent_id = "agent-<name>"`, display name = `<name>`. The resulting id must be legal (see **Agent id syntax** below); an override containing `@`, `/`, or a space is refused at derivation rather than producing an id that later misroutes.
 
+**Designed, not built (Antigravity sessions, G12 in `open-questions.md`):** `SPANREED_AGY_SESSION=<pid>`
+comes before every other rule, in both `derive_agent_identity` and `session_agent_identity`, but
+**only when `<pid>` is the caller's parent** (`os.getppid()`) and `agy/<pid>.json` exists and is
+live. Then the id is that record's `agent_id`. `spanreed agy` sets the variable, and not
+`SPANREED_AGENT_NAME`, which a `claude` started from the agent's shell would inherit and then
+use to register over the `agy` session's row (`session-start` upserts unconditionally; #123).
+The plugin's hooks and MCP server are children of `agy` and pass the parent check. A `claude`
+started under `agy` does not, and nor does a command the agent runs in its shell, which resolves
+as an unanchored caller.
+
+**Designed, not built (Antigravity sessions, G13):** the launcher also sets `SPANREED_AGY_STAT`
+to `gnu` (Linux) or `bsd` (macOS). Only the PreInvocation shim reads it, to choose its `stat`
+form without forking; it carries no identity.
+
 **Designed, not built (adopting a running agent, A7 in `open-questions.md`):** a sleeper's runner also sets `SPANREED_AGENT_ID`, which outranks `SPANREED_AGENT_NAME`, so an adopted sleeper whose id is not `agent-<name>` comes back under its own id. It must be a legal unqualified id. For every other sleeper it equals `agent-<name>`, so nothing changes. It applies at **both** places that read the override: the minting rule above (`derive_agent_identity`), and precedence 1 of "Resolving" below (`session_agent_identity`), which returns on `SPANREED_AGENT_NAME` without consulting the minting rule. `architecture.md` ("Name and id come apart") lists every caller of each.
 
 v1 limitation: two Claude Code sessions started in the same cwd share an agent — fine for the typical one-session-per-repo workflow.
@@ -363,7 +532,7 @@ Re-deriving from the cwd is only correct while the session stands where it start
 
 So identity is resolved against the session, in this order:
 
-1. `SPANREED_AGENT_NAME`, if set — an explicit override outranks everything. (Designed, not built: `SPANREED_AGENT_ID`, when set, outranks it here too; see the override above.)
+1. `SPANREED_AGENT_NAME`, if set — an explicit override outranks everything. (Designed, not built: `SPANREED_AGENT_ID`, when set, outranks it here too; see the override above. Also designed, not built: `SPANREED_AGY_SESSION` outranks both, but only when its pid is the caller's parent and has a live `agy/<pid>.json`, whose `agent_id` is then the answer; see the Antigravity paragraph under "Minting".)
 2. The registry entry whose `pid` is `$CLAUDE_PID`, if exactly one **live** entry matches. A session's *own* entry records that value (see "What `pid` means" below), which is what makes the lookup work. Not every writer does (the table in "What `pid` means" lists each one that does not), so this is a lookup that usually succeeds, not an invariant the store guarantees. A `$CLAUDE_PID` that is not a positive integer written in decimal digits matches nothing, `0` included: an asleep sleeper's row carries `pid` 0 by design (see `registry.json` above), so an anchor of 0 would otherwise adopt that sleeper's identity.
 3. Otherwise, the cwd derivation above. This is the path for a human running `spanreed` at a terminal, who has no session to belong to; it is also what a session gets before its hook has run.
 
@@ -406,6 +575,7 @@ Pid 1 is anchored and is recorded as given, but liveness reads the row as stale 
 | mirrored `<id>@<host>` (the bridge) | **no**: a remote agent's | the bridge's pid | the bridge's pid | the remote pid means nothing locally. The bridge's liveness is that row's liveness (see "Mirrored registry entries"). |
 | a sleeper's row while asleep (`create_sleeper`) | **no session exists** | `0` | `0` | an asleep sleeper has no process, and its record decides presence (see `registry.json` above). This is why an anchor of `0` must match nothing. When it wakes, its Claude's `session-start` writes the row under the first row of this table. |
 | a Codex worker (`spanreed codex`) | **no Claude session**: the worker process is the agent | `os.getpid()` | `os.getpid()` | the worker's liveness is the row's. |
+| an Antigravity session (`spanreed agy`; designed, not built) | **no Claude session**: the `agy` process is the agent | `os.getpid()` before the `exec` | `os.getpid()` before the `exec` | `exec` keeps the pid and the start time, so this is the `agy` process. Its liveness is the row's. The plugin's hooks never write the row. |
 | the MCP `register_agent` tool | **open: [#39](https://github.com/Monkopedia/spanreed/issues/39)** | the caller's `pid`, unchecked | the caller's `pid`, unchecked | MCP server processes receive no `$CLAUDE_PID`, so the tool cannot apply the invariant. Whether it should anchor on `getppid()` at server start or require an explicit pid is #39, which is undecided. This row records current behaviour, not a decision. |
 
 `tests/unit/test_pid_invariant.py` runs every row under every anchor state (unset, `770001`, `0`, `-1`, `²`, `1`). A change to any row changes a case there, and the two belong in the same commit.
@@ -468,6 +638,9 @@ The `spanreed` CLI wraps the same operations for shell/script use and is what th
 | `spanreed sleeper attach N` | `tmux attach` to the sleeper's current session, whatever its generation |
 | `spanreed sleeper create\|list\|wake\|sleep\|retire --host PEER ... [--timeout S]` | *Built (#86); not yet run between real hosts.* Run the operation on a conjoined peer, through this host's bridge to it. Arguments are sent as typed and validated again by the peer; `create --cwd` must be absolute or start with `~`. `--timeout` is at most 600 s and is also the request's lifetime: it is never sent or resent after it. Output is the peer's, each line prefixed `[PEER] `. Exit 0 ok; 1 it ran on the peer and failed; 2 nothing was run (no bridge, a bridge or peer too old, bad argument, timed out before sending, expired); 3 sent, outcome unknown; 4 refused by the peer. A reply this host cannot read is never exit 0. `attach --host` prints the ssh command to run instead (exit 2). The rest of the behaviour is in `architecture.md`, "The commands" |
 | `spanreed sleeper remote-access show\|on\|off` | *Built (#86).* One switch per machine, off by default: while on, every conjoined peer may manage this host's sleepers, which lets it **run commands as this user**: roughly the access ssh gives, but in both directions, and transitive, since conjoining with someone trusts their entire bus and network (see `architecture.md`, "What turning it on grants"). `on` refuses unless stdin is a TTY and this host's label is typed back, a guard against accidents, not against agents, since any process running as the user can write the `config.json` key itself. It records `PATH` for remote creates. Read per request |
+| `spanreed agy [--name N] [-- AGY_ARGS...]` | *Designed, not built (#140).* Run an interactive Antigravity CLI session on the bus. It checks `agy --version` against the tested list (an untested version gets a warning, never a refusal), registers `agent-<N>` (`--name` defaults to `agy-<basename of cwd>`; refused while a live row holds the id under another pid), writes a token and a session record under `agy/`, double-forks the waker, and `exec`s `agy` with `ANTIGRAVITY_SERVER_CSRF_TOKEN` and `SPANREED_AGY_SESSION` set. Arguments after `--` go to `agy` verbatim. The waker rings the session with a doorbell when mail arrives. See `architecture.md`, "Antigravity sessions" |
+| `spanreed agy --doctor [--pid P]` | *Designed, not built.* Run the version check, the plugin check and the behavioural probe against a throwaway `agy` started with no prompt (no model call), or against running session `P`. Also runs the platform checks `ports`, `lock_table`, `liveness`, `hook_start` and `stat` (architecture.md, "Linux and macOS"), the validation path on macOS. Prints each check by name with pass or fail and what it means |
+| `spanreed agy-hook session-start\|stop\|pre-invocation` | *Designed, not built.* Plumbing for the spanreed plugin's `agy` hooks. Not for people |
 | `spanreed conjoin HOST` | Bridge this bus to a peer's over a persistent SSH pipe (`--serve` is the remote plumbing end) |
 
 ## Cross-host bridge wire-format
