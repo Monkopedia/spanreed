@@ -477,7 +477,7 @@ has no Monitor. This is not a headless worker like a Codex worker: the owner ask
 interactive model.
 
 The evidence is [findings.md, Test 15](findings.md#test-15-can-another-process-wake-an-antigravity-cli-session-2026-12-10).
-This section is the design. Questions G1 to G11 in
+This section is the design. Questions G1 to G13 in
 [`open-questions.md`](open-questions.md#antigravity-sessions-designed-not-built) are the owner's to
 answer, and this section is written as if each recommendation there is taken.
 
@@ -493,10 +493,11 @@ the service the status read already uses.
 spanreed agy [--name N] [-- AGY_ARGS...]
   ├─ version check: `agy --version` against the tested list   (warn, never refuse)
   ├─ refuse if a live row holds agent-<N> under another pid
-  ├─ token → agy/<pid>.token (0600); session record → agy/<pid>.json
+  ├─ token → agy/<pid>.token (0600); session record → agy/<pid>.json,
+  │    with announced_through = the inbox's last msg_id now
   ├─ registry row: agent-<N>, pid = this pid (agy's, after the exec)
-  ├─ fork the waker (its own session, out of the terminal's process group)
-  └─ exec agy with ANTIGRAVITY_SERVER_CSRF_TOKEN, SPANREED_AGENT_NAME, SPANREED_AGY_SESSION
+  ├─ double-fork the waker (reparented away from agy; its own session)
+  └─ exec agy with ANTIGRAVITY_SERVER_CSRF_TOKEN and SPANREED_AGY_SESSION
 
 the waker (one per agy process, exits when agy does)
   ├─ find the HTTP port: /proc/<pid> loopback listeners, the one that answers Heartbeat
@@ -533,7 +534,8 @@ In order:
 2. **Check the version** (see "Version policy" below). An untested version is a warning, never a
    refusal.
 3. **Identity** (G8). The agent is `agent-<N>` with display name `<N>`, the same shape
-   `SPANREED_AGENT_NAME` gives a Claude session. `--name` defaults to `agy-<basename of cwd>`.
+   `SPANREED_AGENT_NAME` gives a Claude session (but the launcher does not set that variable;
+   see "How the session's processes know its id"). `--name` defaults to `agy-<basename of cwd>`.
    It never takes the cwd-derived `agent-<hash>`: that is the id a Claude session in the same
    directory gets, and two agents of different kinds sharing one inbox would each see half the
    mail. If a **live** row holds the id under another pid, the launcher refuses and names that
@@ -541,14 +543,28 @@ In order:
    as a Codex worker's does. A stale holder does not block.
 4. **Token.** 32 hex characters from `secrets.token_hex(16)`, written to `agy/<pid>.token`. See
    "Token handling".
-5. **Session record** `agy/<pid>.json`, with `wake` set to `starting`. Fields are in
+5. **Session record** `agy/<pid>.json`, with `wake` set to `starting` and `announced_through`
+   set to the `msg_id` of the inbox's last line, read **before** the row is written (`null` if
+   the inbox is empty or absent). That marker is where delivery starts, so mail from before the
+   launch is not replayed, and mail that arrives between the row write and the waker's first
+   read is not missed. Fields are in
    [`protocol.md`](protocol.md#agypidjson--antigravity-session-records).
 6. **Registry row**: the agent id and name, `working_dir` the cwd, `pid` this process's own pid,
    `pid_start` its start time, and `agy` set to `{"wake": "starting", "note": ...}`.
-7. **Fork the waker**, detached into its own session (`setsid`), so that Ctrl-C at the `agy`
-   prompt, which signals the terminal's foreground process group, does not reach it.
-8. **`exec agy`** with `ANTIGRAVITY_SERVER_CSRF_TOKEN=<token>`, `SPANREED_AGENT_NAME=<N>` and
-   `SPANREED_AGY_SESSION=<pid>` added to the environment.
+7. **Double-fork the waker.** The launcher forks a child, which calls `setsid` and forks the
+   waker, then exits at once. The launcher waits for that child and records the waker's pid and
+   start time. Two reasons:
+   - **A waker that dies must read as dead.** A single fork would make `agy` the waker's
+     parent once the launcher `exec`s. `agy` has no reason to reap a child it did not spawn, so
+     a dead waker would stay a zombie, and a zombie passes `kill(pid, 0)` with its start time
+     unchanged, so readers would go on showing the wake as working. After a double fork the
+     waker is reparented to init, or to the nearest subreaper, either of which reaps it. As a
+     second guard, the liveness read also treats a pid whose `/proc/<pid>/stat` state is `Z` as
+     dead.
+   - **Ctrl-C must not reach it.** In its own session, the waker is outside the terminal's
+     foreground process group, which is what Ctrl-C at the `agy` prompt signals.
+8. **`exec agy`** with `ANTIGRAVITY_SERVER_CSRF_TOKEN=<token>` and `SPANREED_AGY_SESSION=<pid>`
+   added to the environment.
 
 **Why `exec`.** The row's `pid` must be the `agy` process, because the row is live exactly while
 `agy` runs (protocol.md, "What `pid` means"). `exec` keeps the pid and the start time, so the
@@ -592,8 +608,10 @@ The waker finds them from `/proc`: the socket inodes in `/proc/<pid>/fd`, matche
 Heartbeat"). If more than one does, wake is off too, because it will not guess which port is the
 right one. The port goes into the session record.
 
-This needs `/proc`, so it works on Linux only. On macOS the waker sets wake off and says that
-`/proc` is missing. macOS is not a v1 target. `agy` also logs the line "listening on random port at
+This needs `/proc`, and so do the presence-lock check and the waker's liveness read. Whether
+v1 is Linux-only is the owner's call (G13). As if the recommendation is taken: on a host without
+`/proc` (macOS), the waker sets wake off and says that `/proc` is missing, and the session is
+still on the bus, with the next-turn notice. `agy` also logs the line "listening on random port at
 N for HTTP". `--doctor` reads it as a cross-check, but the waker does not use it, because reading
 it would mean overriding the user's `--log-file`.
 
@@ -622,15 +640,37 @@ with `spanreed agy`" (rule 7).
   known. Stop runs once per turn, so it costs little.
 - **PreInvocation** is the next-turn notice (G7, below). It runs before every model call, so it
   returns at once unless `invocationNum` is 0.
-- **The MCP server** is `spanreed-mcp`, unchanged, in the plugin's `mcp_config.json`. `agy`
-  starts it once per process, at the first prompt, with the plugin directory as its cwd. It does
-  not restart it on `/clear`, and its environment carries no conversation id (all measured). So
-  a cwd-derived identity would be the plugin directory's. The tools that act on "this session"
-  (`set_name`, `set_focus`, `set_status`) get the right id only from `SPANREED_AGENT_NAME`, which
-  the server must inherit from `agy`. Hooks inherit the launch environment (measured), but the MCP
-  server's environment was checked only for `ANTIGRAVITY_*` and `PLUGIN_*` names. **This is the
-  implementation's first test.** The tools that take an explicit `agent_id`, `send_message` and
-  `recv_messages`, are unaffected either way.
+- **The MCP server** is `spanreed-mcp` in the plugin's `mcp_config.json`. `agy` starts it once
+  per process, at the first prompt, with the plugin directory as its cwd. It does not restart it
+  on `/clear`, and its environment carries no conversation id (all measured). So a cwd-derived
+  identity would be the plugin directory's. It gets the session's id as described next.
+
+### How the session's processes know its id (G12)
+
+**The launcher does not set `SPANREED_AGENT_NAME`.** That variable is inherited by every process
+under `agy`, including a `claude` the agent starts from its shell. That `claude`'s `session-start`
+would mint `agent-<N>` from it and register it under its own pid. `session-start` upserts
+unconditionally today (`_cmd_session_start` in `cli.py`; the inherited-override question is
+[#123](https://github.com/Monkopedia/spanreed/issues/123)), so it would take over the `agy`
+session's row: the row's pid becomes that `claude`'s, and the `agy` session's liveness, status
+and wake state are written onto someone else's row.
+
+Instead, the only variable is `SPANREED_AGY_SESSION=<pid>`, and it counts only when its pid is
+the caller's **parent** and has a session record. Then the agent id is read from that record.
+The hooks and the MCP server are children of `agy` (both measured), so they pass. A `claude`
+started from the agent's shell does not: its hooks' and MCP server's parent is that `claude`, so
+the variable is ignored there and it registers under its own identity. One identity rule gains
+a step: `derive_agent_identity` and `session_agent_identity` check `SPANREED_AGY_SESSION` this
+way first (protocol.md, "Identity model").
+
+The cost: a `spanreed` command the **agent runs in its shell** has a shell as its parent, so it
+does not pass, and it resolves the way any unanchored caller does (the cwd). An `agy` agent
+uses the MCP tools, which are unaffected. The SessionStart text says so.
+
+The MCP server's environment was checked only for `ANTIGRAVITY_*` and `PLUGIN_*` names, so
+whether it inherits `SPANREED_AGY_SESSION` is **not verified**. Hooks inherit the launch
+environment (measured). **This is the implementation's first test.** The tools that take an
+explicit `agent_id`, `send_message` and `recv_messages`, are unaffected either way.
 
 ### Which conversation
 
@@ -659,10 +699,12 @@ launch, and is not done.
 
 ### Delivery: a doorbell, not the message (G1)
 
-The waker tails the session's inbox from the end, as Claude's Monitor does (`tail -n 0`). Mail
-that arrived before the launch is not replayed, which matches what a Claude session gets.
-Lines that arrive within 1 s of each other are rung once. For each batch past the session record's
-`announced_through`, when wake is on and the conversation check passes, the waker sends:
+The waker reads the session's inbox from the line after `announced_through`, which the launcher
+set to the inbox's last line before it wrote the row. So mail from before the launch is not
+replayed, the same as a Claude session's `tail -n 0`, and mail that lands between the row write
+and the waker's first read is still rung. Lines that arrive within 1 s of each other are rung
+once. A ring covers every line past `announced_through`, so a line whose ring failed is rung
+again with the next one. When wake is on and the conversation check passes, the waker sends:
 
 ```
 POST http://127.0.0.1:<port>/exa.language_server_pb.LanguageServerService/SendAgentMessage
@@ -675,7 +717,17 @@ The doorbell names the agent, how many messages, and each one's sender and `msg_
 the agent to call the spanreed MCP server's `recv_messages(agent_id=..., since_msg_id=...)` and
 to reply with **the spanreed** `send_message`. `agy` has a `send_message` tool of its own, and how
 `agy` namespaces a plugin's tools when their names collide was not checked. **No message body goes
-in the doorbell.** `announced_through` then advances under `agy/<pid>.lock`.
+in the doorbell.**
+
+**`announced_through` advances only when the ring is known to have reached a turn**, always
+under `agy/<pid>.lock`:
+
+| Ring outcome | `announced_through` |
+|---|---|
+| 200, and `runState` was `RUNNING` when it was sent | advances at once: a ring mid-turn is read at that turn's next model call (measured) |
+| 200 to an idle conversation | does not move yet. The waker sets `ring_pending` (`through`, `sent_at`). It advances, and `ring_pending` is cleared, when `runState` leaves `RUN_STATE_IDLE` or a turn's PreInvocation hook records a start after `sent_at`, whichever comes first, within 10 s |
+| 200, and neither within 10 s | does not move. `ring_pending` is cleared and the note says the ring was not confirmed, so the next-turn notice announces those lines. If `agy` also held the message and delivers it late, as it does for a conversation with no turn yet (measured), the agent sees the doorbell twice. That duplicate is accepted: shown twice beats never shown |
+| not 200, or no answer | does not move. Logged with the status and body. The next new line, or the next-turn notice, covers those lines. After 3 such rings in a row, `wake` becomes `off` with the last error as its note |
 
 Why a doorbell:
 
@@ -691,10 +743,8 @@ Why a doorbell:
 (measured: errors logged, nothing else), so it may be what `agy`'s own reply path aims at. No
 conversation has that id.
 
-**Confirming a ring.** A 200 says only that the call was accepted: a ring to a conversation that
-does not exist also gets 200 (measured). So when the conversation was idle, the waker reads
-`runState` again. If it has not left `RUN_STATE_IDLE` within 10 s, the bus row's note says the
-ring was not confirmed, and the next-turn notice covers the mail.
+**Why a 200 is not enough.** It says only that the call was accepted: a ring to a conversation
+that does not exist also gets 200 (measured). Hence the confirmation in the table above.
 
 **Mid-turn (G3).** A ring sent while a turn is running is read at that turn's next model call.
 It does not start a new turn afterwards (measured, with `queuedMessages` at its default,
@@ -704,9 +754,14 @@ measured).
 
 ### The next-turn notice (G7)
 
-The PreInvocation hook, at `invocationNum` 0, compares the inbox with `announced_through`. If
-lines lie past it, the hook injects the same doorbell text as a `systemMessage` and advances
-`announced_through` under `agy/<pid>.lock`. It covers every case where a ring did not go out:
+The PreInvocation hook, at `invocationNum` 0, records that a turn started (`turn_started_at`),
+then compares the inbox with `announced_through`. It skips lines up to a `ring_pending` younger
+than 10 s, because the turn now starting is most likely the one that ring started. If lines lie
+past both, the hook injects the same doorbell text as a `systemMessage` and advances
+`announced_through` under `agy/<pid>.lock`. `announced_through: null` means the inbox was empty
+at launch, so every line in it is unannounced. If the marker's `msg_id` is no longer in the inbox
+(the file was rewritten), every line is treated as unannounced and the note says so: shown again
+beats lost. It covers every case where a ring did not go out:
 wake off, a ring held back by the conversation check, a ring that was not confirmed, and mail
 that arrived before the first conversation. It wakes nothing. It shows the mail at the next turn,
 whatever started that turn. It uses only documented hook behaviour, so it keeps working when the
@@ -789,9 +844,23 @@ this, because `agy` is not on the build host. A Codex worker has the same limit.
 ### When things break: what the bus shows
 
 Every state is on the registry row as `agy: {"wake": ..., "note": ...}`, which the waker writes
-when the state changes. It is shown by `spanreed list` and `list_agents`, and mirrored over
-`conjoin` like any field of the row. `send` to an `agy` agent exits 0 only when wake is `on` or
-`on_untested`. Otherwise it exits 3 (written, only queued), with the note as the reason.
+when the state changes. One state no waker can write is its own death. So `StateStore.list_agents`
+overlays it on read, the way it overlays a sleeper's state: when the record's waker pid is dead,
+recycled or a zombie while `agy` lives, the row reads `wake: waker_dead`, whatever is on disk.
+
+**Peers see the same.** The `conjoin` bridge builds the registry snapshot it pushes from
+`list_agents(include_stale=True)` (`bridge.py`), so the overlaid value is what a peer mirrors.
+A peer learns of a dead waker at the next sync, and never sees `on` for a session nobody can
+wake.
+
+**Senders are told, by every path.** The rule lives in `StateStore.delivery_verdict`, which both
+the CLI `send` and the MCP `send_message` use. For an `agy` row it returns live only when `wake`
+is `on` or `on_untested`. Otherwise it returns not live, with the note: the message is written
+and will be shown at the session's next turn, not woken. So `send` exits 3, and `send_message`
+returns `delivered_to_live_session: false` with that text in `delivery`. For a mirrored
+`<id>@<host>` row, the bridge's state is checked first, as today. When the link is attached, the
+mirrored row's `agy.wake` decides in the same way, as of the last sync, and the text says how old
+that sync is.
 
 | Situation | `wake` | What happens to mail |
 |---|---|---|
@@ -801,11 +870,11 @@ when the state changes. It is shown by `spanreed list` and `list_agents`, and mi
 | untested version, probe passed | `on_untested` | rung; the note names the version |
 | port not found, token refused, or a probe check failed | `off` | the note names the cause; shown at the next turn |
 | the recorded conversation is no longer open (`/clear`, `/resume`) | `held` | waits until a hook records the new one, then rung |
-| a ring got 200 but no turn started | the state stays; the note says "not confirmed" | shown at the next turn |
-| a ring got a non-200 | `off` after 3 in a row; each one logged | shown at the next turn |
-| the waker died, `agy` still running | read as `waker_dead` (its pid is in the record) | shown at the next turn; restart with `spanreed agy` |
+| a ring got 200 but no turn started within 10 s | the state stays; the note says "not confirmed" | `announced_through` does not move; shown at the next turn |
+| a ring got a non-200 | `off` after 3 in a row; each one logged | `announced_through` does not move; rung again with the next line, or shown at the next turn |
+| the waker died, `agy` still running | `waker_dead`, overlaid on read (above), and so on peers too | shown at the next turn; restart with `spanreed agy` |
 | `agy` exited | the row is stale by pid; the waker deletes the record and token | as for any stopped session |
-| `/proc` missing (macOS) | `off` | shown at the next turn |
+| `/proc` missing (macOS; G13) | `off` | shown at the next turn |
 
 The waker logs every ring, probe result and state change to `agy/<pid>.log`, never the token.
 Anything it did not expect is logged with its traceback, and the waker sets `off` and exits. `agy`
@@ -829,7 +898,11 @@ keeps running without the wake, and the bus says so.
   capability the uid did not already have. It also lives only as long as the session.
 - **The agent itself** already has a path to its own server. The commands it runs get the
   server's address and a token of `agy`'s own (measured). The shipped `conversations` skill
-  tells it how to use them. Whether that token is accepted by `SendAgentMessage` was not checked.
+  tells it how to use them. Whether that token is accepted by `SendAgentMessage` was not
+  checked by a call. The evidence points that way: the skill's own helper posts to
+  `LanguageServerService/<method>` with that token (seen in the binary's strings by #147's
+  reviewer). If so, the agent can already start turns in its own conversations without
+  spanreed. This does not change the conclusion above: the boundary is the uid.
   Spanreed's token does not reach the agent.
 - **Bus senders.** Any sender on the bus can start a turn by mailing the agent, exactly as with a
   Claude session's Monitor. The doorbell carries no body, so what the sender wrote reaches the
@@ -837,7 +910,8 @@ keeps running without the wake, and the bus says so.
 
 ### Not verified yet (Antigravity)
 
-- Whether the MCP server inherits `SPANREED_AGENT_NAME` (see "The plugin").
+- Whether the MCP server inherits `SPANREED_AGY_SESSION` (see "How the session's processes
+  know its id").
 - `runState` while a permission prompt or `ask_question` is waiting (see "Status").
 - Whether a plugin installed globally with `agy plugin install` loads its hooks and MCP server the
   way the workspace plugin measured here did.

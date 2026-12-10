@@ -328,7 +328,7 @@ Design in [`architecture.md`](architecture.md#antigravity-sessions), evidence in
 [findings.md, Test 15](findings.md#test-15-can-another-process-wake-an-antigravity-cli-session-2026-12-10).
 The request is #140: `agy` sessions on the bus, with a live wake of the idle TUI. One policy is
 already the owner's (2026-12-10, on #140): check the version and warn on every launch, and never
-pin `agy`. G1 to G5 are #140's five open questions. G6 to G11 came up while designing. **All are
+pin `agy`. G1 to G5 are #140's five open questions. G6 to G11 came up while designing, and G12 and G13 came up in review 6287561008. **All are
 open.** Each has a recommendation, and the design is written as if each one is taken.
 
 - **G1. Full message or doorbell in `SendAgentMessage`'s `content`.** *Recommendation: a
@@ -406,6 +406,25 @@ open.** Each has a recommendation, and the design is written as if each one is t
   because the server is up before any prompt (measured). A full wake test needs two model turns
   (one to make a conversation, one rung), and is left out of v1. If the owner wants it, it would
   be opt-in (`--doctor --wake-test`), because it spends quota.
+- **G12. How the session's hooks and MCP server learn its id.** The obvious choice,
+  `SPANREED_AGENT_NAME`, is inherited by everything under `agy`, including a `claude` the agent
+  starts from its shell. That `claude`'s `session-start` would mint the same id and, because it
+  upserts unconditionally (#123), take over the `agy` session's row under its own pid.
+  *Recommendation: the launcher sets only `SPANREED_AGY_SESSION=<agy pid>`, honoured only when
+  that pid is the caller's parent and has a live session record, and the id comes from the
+  record.* The hooks and the MCP server are `agy`'s children (measured for hooks and for a stub
+  MCP server), so they pass. A nested `claude` does not. The cost is that a `spanreed` command
+  the agent runs in its shell has a shell for a parent and resolves by cwd, as for a human. An
+  `agy` agent uses the MCP tools, which are unaffected. The alternative is to keep
+  `SPANREED_AGENT_NAME` and make `session-start` refuse an id a live row holds under another pid.
+  That is #123's question, and it would change Claude sessions too, so it is not recommended
+  here.
+- **G13. Linux only for v1?** Finding the port, the presence-lock check and the waker's zombie
+  check all read `/proc`. *Recommendation: Linux only for v1.* On a host without `/proc`, the
+  session still joins the bus, with wake `off`, the reason "no /proc" shown, and the next-turn
+  notice still working. Neither `agy` nor any of these mechanisms has been tried on macOS, so
+  porting them (with `lsof` for the port, for instance) would be designed blind. The owner's
+  fleet includes a Mac, so this is his call, not an assumption the design should make.
 
 ## Out-of-scope (for now)
 
