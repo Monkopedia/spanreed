@@ -1741,9 +1741,10 @@ It is a relay, not a comment from his own account:
 > missed (does it adopt the existing inbox cursor?). Pilot targets once it lands:
 > hauler, sdbus-kotlin, lsp-kotlin.
 
-The request settles three things: the conversation is kept (the first wake resumes it),
+The request asks for three things: the conversation is kept (the first wake resumes it),
 the bus id is kept and the display name is not the hex, and the handover has no double
-run and no missed mail. The rest is the author's design, as the owner's answers shaped
+run and no missed mail. The design meets no double run only on a condition ("What is
+guaranteed", under "The handover"). The rest is the author's design, as the owner's answers shaped
 it. In particular, **the owner stops the agent himself and then runs `create`**, and
 `create` refuses while the session is live (A1). `create` never ends a session.
 
@@ -1891,8 +1892,10 @@ and has nothing to undo, so it needs no freeze, abort path or recovery.
      hand-run `claude --resume`.
    - **(c) For an id derived from a cwd, a live `sessions/<pid>.json` has that cwd**: a
      session there mints the same id.
-   - **(d) A live process holds the conversation's transcript file open** (found
-     through `/proc/<pid>/fd`).
+   - **(d) A live `claude` process holds the conversation's transcript file open**
+     (found through `/proc/<pid>/fd`). Only processes running `claude` count, so a
+     person's `tail -f`, `less` or editor on the transcript does not block adoption or
+     wakes. The refusal names the pid and its command.
 
    The row holds only the latest pid, and two sessions in one cwd share an id
    (protocol.md), so the row alone cannot show a second session; (a) to (d) are there for
@@ -1960,13 +1963,18 @@ by the wake their own send triggers once the record exists.
 **What is guaranteed.**
 - *No double run, on a condition.* `create` refuses while the row is live, while any
   process tails the inbox, while a live session file names the conversation or (for a
-  cwd-derived id) its cwd, and while a live process holds the transcript open. After the
+  cwd-derived id) its cwd, and while a live `claude` process holds the transcript open. After the
   commit nothing launches Claude except the wake path, which runs A9's session-file and
   open-transcript checks before every launch. A session that registers the id between
   step 1's checks and the row write is caught by a plain create's own re-check under the
   registry lock: the row is live, so the record is deleted and `create` refuses. **This
-  holds when only one session used the id, or when Claude Code drops its session file
-  and its `tail` only after its last transcript write and just before its process ends.**
+  holds when only one session used the id and its registry row was written by
+  `session-start`, or when Claude Code drops its session file and its `tail` only after
+  its last transcript write and just before its process ends.** `session-start` writes
+  the session's own `$CLAUDE_PID`, so an exiting `claude` still reads as live. A row
+  last written by `register --pid N` or the MCP `register_agent` tool carries whatever
+  pid its caller gave (#39), which can read as stale while `claude` is still exiting;
+  for such a row the single-session case is no safer than the two-session one.
   That exit order is not verified. If a second session sharing the id is still alive
   after dropping both, and is not writing its transcript at that moment, every check
   passes, and step 3's wake can launch `claude --resume` while the old process is still
@@ -2060,8 +2068,8 @@ are hard to reach when the sleeper's id is `agent-<name>`:
   sleeps, gives two Claude processes on one conversation once mail wakes the sleeper.
   Owners are used to resuming these agents by hand. So (A9), before every launch, the
   wake also refuses when any live pid's `~/.claude/sessions/<pid>.json` names the
-  record's session id, with a matching `procStart`, or when any live process holds the
-  conversation's transcript file open. This applies to every sleeper, works on a
+  record's session id, with a matching `procStart`, or when any live `claude` process
+  holds the conversation's transcript file open (named by pid in the refusal). This applies to every sleeper, works on a
   best-effort basis (the file is internal, and a transcript is held open only while it
   is written), and is never the only guard. Adoption runs the same checks at step 1 of
   "The handover", along with the inbox-listener check,

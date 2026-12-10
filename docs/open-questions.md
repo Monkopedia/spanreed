@@ -171,9 +171,11 @@ Still open:
 ## Adopting a running agent as a sleeper (designed, not built)
 
 Design in [`architecture.md`](architecture.md#adopting-a-running-agent). The request came from
-the owner on 2026-11-25, as main-coordinator relayed it. It settles three things: the adopted
+the owner on 2026-11-25, as main-coordinator relayed it. It asks for three things: the adopted
 conversation is resumed, the bus id is kept (not shown as hex), and the handover has no double run
-and no missed mail. The design posed A1–A15. The owner answered them, one at a time, on
+and no missed mail. The design meets the first two and no missed mail. It meets no double run for
+a single session whose row was written by `session-start`, and for two sessions in one cwd only if
+Claude Code's unverified exit order holds (architecture.md, "What is guaranteed"). The design posed A1–A15. The owner answered them, one at a time, on
 2026-12-10, recorded in PR #129's comments; each is resolved below with its answer. Under A1's
 answer, A2, A14 and A15 are moot.
 
@@ -218,7 +220,7 @@ answer, A2, A14 and A15 are moot.
 - **A9. A hand-run `claude --resume` of a sleeper's conversation** (resolved: owner,
   2026-12-10, PR #129 comment). As recommended: check before each wake and at adoption, and
   refuse. Before each wake: a live pid's `sessions/<pid>.json` names the session id, or a live
-  process holds the transcript open (added after review 6285126121, as one more best-effort
+  `claude` process holds the transcript open (added after review 6285126121, as one more best-effort
   check of this kind). At adoption also: a process tails the id's inbox, or (cwd-derived id) a
   live session has that cwd. Best-effort, never the only guard. Whether these together rule out
   a double run depends on Claude Code's exit order, which is not verified (architecture.md).
