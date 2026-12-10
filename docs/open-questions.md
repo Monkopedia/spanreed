@@ -235,9 +235,11 @@ Still open:
   - The small points, taking the coder's defaults: `--timeout` more than 0 and at most 600,
     else exit 2; "this machine" is `socket.gethostname()`; the target's stdout and stderr go
     to ours, prefixed; `--host` must pass the `hello` label check, else exit 2.
-- **A call stage 3 made where the answers above are silent:** `--timeout` given without
-  `--host` is refused, exit 2, rather than silently ignored by the local command. The owner's
-  to change.
+- **`--timeout` without `--host`** (resolved: owner, 2026-12-10, PR #154 comment
+  https://github.com/Monkopedia/spanreed/pull/154#issuecomment-7601866426). Stage 3 first
+  refused it, exit 2, a call the answers above did not cover. The owner: a **warning, and the
+  local command continues**. The warning goes to stderr and says `--timeout` only applies with
+  `--host`; it is not refused. Built.
 - **Default-on after a few releases?** Deferred by the owner on 2026-11-25: "that sounds fine for
   now, maybe after a few releases we turn it on by default". Revisit once remote management has
   shipped and been used. Turning it on by default would also turn on what "What turning it on

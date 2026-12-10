@@ -879,11 +879,12 @@ def _cmd_session_start(_args: argparse.Namespace) -> int:
 
 def _cmd_sleeper(args: argparse.Namespace) -> int:
     if getattr(args, "timeout", None) is not None and args.host is None:
+        # Warned, not refused (owner, 2026-12-10, PR #154): the local command runs.
         print(
-            f"spanreed sleeper {args.sleeper_cmd}: --timeout applies only with --host",
+            f"spanreed sleeper {args.sleeper_cmd}: warning: --timeout applies only with "
+            f"--host; ignored here",
             file=sys.stderr,
         )
-        return 2
     handlers = {
         "create": _sleeper_create,
         "list": _sleeper_list,

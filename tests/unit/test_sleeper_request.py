@@ -206,8 +206,12 @@ class TestRefusedBeforeSending:
     def test_timeout_without_host(
         self, store: StateStore, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        assert main(["sleeper", "list", "--timeout", "5"]) == 2
-        assert "--timeout applies only with --host" in capsys.readouterr().err
+        """Warned, and the local command runs (owner, 2026-12-10, PR #154)."""
+        assert main(["sleeper", "list", "--timeout", "5"]) == 0
+        out, err = capsys.readouterr()
+        assert "warning: --timeout applies only with --host" in err
+        assert "no sleepers" in out  # the local list ran
+        assert spool_files(store) == []
 
     def test_no_bridge_ever(self, store: StateStore, capsys: pytest.CaptureFixture[str]) -> None:
         assert main(["sleeper", "wake", "--host", PEER, "X"]) == 2

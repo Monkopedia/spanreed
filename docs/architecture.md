@@ -1202,8 +1202,9 @@ spanreed sleeper retire --host PEER X [--timeout S]
 - `--host` naming this host is refused ("that is this machine; drop `--host`").
   "This host" is `socket.gethostname()`. `PEER` must also pass the check a `hello`
   label passes (it becomes a directory name), and `--timeout` must be more than 0;
-  either failing is exit 2, before anything is written. `--timeout` without
-  `--host` is refused, exit 2, since it would otherwise be ignored.
+  either failing is exit 2, before anything is written. `--timeout`
+  without `--host` prints a warning on stderr that it applies only with `--host`, and
+  the local command runs (owner, 2026-12-10, PR #154).
 - `--permission-mode` is still checked here against the static `PERMISSION_MODES`
   with `--host`, exit 2 (owner, 2026-12-10). The target checks it again.
 - The target's `stdout` goes to this host's stdout and its `stderr` to stderr, each
