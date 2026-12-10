@@ -67,6 +67,13 @@ plugin version and reports "up to date" — it never re-pulls the plugin files.
 A unit test (`test_plugin_version_matches_pyproject`) and the release workflow
 both assert these match, so a half-bump fails `make check` / the tagged build.
 
+The release workflow has two jobs. `check` runs the version-sync assertion and
+the same checks as CI (`ruff format --check`, `ruff check`, `pyright`, `pytest`)
+with read-only permissions. `publish` needs `check`, and only it holds the `pypi`
+environment and the `id-token: write` permission it uses to build and publish.
+A tag on a commit with failing checks therefore never reaches PyPI, and the
+checks never run with the ability to mint a PyPI token.
+
 To cut a release:
 
 ```bash
