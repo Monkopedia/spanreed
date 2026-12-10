@@ -96,7 +96,7 @@ whitespace, not empty.
 """
 
 
-def _is_valid_host(host: str) -> bool:
+def is_valid_host(host: str) -> bool:
     """True if ``host`` is safe to use as a routing suffix and a glob literal.
 
     The peer chooses this string and we interpolate it into ``Path.glob`` and
@@ -342,7 +342,7 @@ class Bridge:
         """Act on one frame. Returns True when the reader must stop (refused peer)."""
         if kind == "hello":
             host = str(frame["host"])
-            if not _is_valid_host(host):
+            if not is_valid_host(host):
                 # Refuse the connection rather than routing on it. This value
                 # reaches Path.glob(); "*" there matches every host-qualified
                 # inbox, including mail queued for an unrelated peer.

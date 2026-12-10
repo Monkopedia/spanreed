@@ -16,8 +16,12 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from spanreed.protocol import validate_agent_id
+
+if TYPE_CHECKING:
+    from spanreed.protocol import Agent
 
 
 def derive_agent_identity(working_dir: Path | None = None) -> tuple[str, str]:
@@ -87,37 +91,10 @@ def session_agent_identity(
 
     derived_id, derived_name = derive_agent_identity(working_dir)
 
-    claude_pid = os.environ.get("CLAUDE_PID")
-    # A non-positive anchor matches nothing. The registry does hold pid-0 rows
-    # on purpose — an asleep sleeper's, which has no process — so "0" reaching
-    # the lookup below would adopt that sleeper's identity. ``isdecimal``, not
-    # ``isdigit``: "²" is a digit that ``int()`` rejects.
-    if not claude_pid or not claude_pid.isdecimal() or int(claude_pid) <= 0:
+    agent = _claude_pid_agent()
+    if agent is None:
         return derived_id, derived_name, None
 
-    # Imported here, not at module scope: the SessionStart hook and the Monitor
-    # both import this module, and neither should pay for the store on a path
-    # that may not need it.
-    from spanreed.store import StateStore
-
-    pid = int(claude_pid)
-    # Live entries only. ``$CLAUDE_PID`` is our own ancestor, so it is alive by
-    # construction, which means the *only* staleness a matching entry can have
-    # is a ``pid_start`` mismatch — i.e. exactly pid reuse. Consulting the
-    # include-stale view here would therefore buy nothing except the hijack:
-    # a dead agent whose pid was recycled onto this session would be adopted as
-    # our identity, and the drift warning below would assert it was correct.
-    # (A session mid-restart does not need it either: its entry still holds the
-    # *old*, dead pid, so it cannot match the new one regardless.)
-    owned = [a for a in StateStore().list_agents() if a.pid == pid]
-    if len(owned) != 1:
-        # Zero: this session has not registered yet (the hook has not run, or
-        # this is not a Claude session at all). More than one: the registry is
-        # ambiguous about who owns the pid, and guessing would be worse than
-        # the status quo. Both fall through to the directory answer.
-        return derived_id, derived_name, None
-
-    agent = owned[0]
     if agent.agent_id == derived_id:
         # Both answers agree, so nothing is riding on how we got here.
         return agent.agent_id, agent.name, None
@@ -150,6 +127,61 @@ def session_agent_identity(
             " alone. See issue #31."
         )
     return agent.agent_id, agent.name, warning
+
+
+def _claude_pid_agent() -> Agent | None:
+    """The one live registry entry whose ``pid`` is ``$CLAUDE_PID``, if exactly one.
+
+    Precedence 2 of :func:`session_agent_identity`, and what makes an agent id
+    *anchored* for :func:`anchored_agent_id`.
+    """
+    claude_pid = os.environ.get("CLAUDE_PID")
+    # A non-positive anchor matches nothing. The registry does hold pid-0 rows
+    # on purpose — an asleep sleeper's, which has no process — so "0" reaching
+    # the lookup below would adopt that sleeper's identity. ``isdecimal``, not
+    # ``isdigit``: "²" is a digit that ``int()`` rejects.
+    if not claude_pid or not claude_pid.isdecimal() or int(claude_pid) <= 0:
+        return None
+
+    # Imported here, not at module scope: the SessionStart hook and the Monitor
+    # both import this module, and neither should pay for the store on a path
+    # that may not need it.
+    from spanreed.store import StateStore
+
+    pid = int(claude_pid)
+    # Live entries only. ``$CLAUDE_PID`` is our own ancestor, so it is alive by
+    # construction, which means the *only* staleness a matching entry can have
+    # is a ``pid_start`` mismatch — i.e. exactly pid reuse. Consulting the
+    # include-stale view here would therefore buy nothing except the hijack:
+    # a dead agent whose pid was recycled onto this session would be adopted as
+    # our identity, and session_agent_identity's drift warning would assert it was correct.
+    # (A session mid-restart does not need it either: its entry still holds the
+    # *old*, dead pid, so it cannot match the new one regardless.)
+    owned = [a for a in StateStore().list_agents() if a.pid == pid]
+    if len(owned) != 1:
+        # Zero: this session has not registered yet (the hook has not run, or
+        # this is not a Claude session at all). More than one: the registry is
+        # ambiguous about who owns the pid, and guessing would be worse than
+        # the status quo. Both fall through to the directory answer.
+        return None
+
+    return owned[0]
+
+
+def anchored_agent_id() -> str | None:
+    """The calling session's agent id, only if something anchors it; else ``None``.
+
+    Anchored means ``SPANREED_AGENT_NAME`` or a registry entry matching
+    ``$CLAUDE_PID``: precedences 1 and 2 of :func:`session_agent_identity`. Its
+    precedence 3, the id derived from the cwd, is not an anchor, since a person
+    at a terminal would be named by wherever they stood. Used for a remote
+    sleeper request's ``requested_by`` (#86 stage 3; owner, 2026-12-10).
+    """
+    override = os.environ.get("SPANREED_AGENT_NAME")
+    if override:
+        return validate_agent_id(f"agent-{override}", qualified_ok=False)
+    agent = _claude_pid_agent()
+    return agent.agent_id if agent is not None else None
 
 
 def session_pid() -> int:

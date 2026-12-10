@@ -25,7 +25,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from spanreed import sleeper_ops
+from spanreed import sleeper_ops, sleeper_request
 from spanreed._fsmode import private_dir, tighten_tree, touch_private, write_private_text
 from spanreed.codex_approvals import MODES
 from spanreed.identity import derive_agent_identity, session_agent_identity, session_pid
@@ -878,6 +878,13 @@ def _cmd_session_start(_args: argparse.Namespace) -> int:
 
 
 def _cmd_sleeper(args: argparse.Namespace) -> int:
+    if getattr(args, "timeout", None) is not None and args.host is None:
+        # Warned, not refused (owner, 2026-12-10, PR #154): the local command runs.
+        print(
+            f"spanreed sleeper {args.sleeper_cmd}: warning: --timeout applies only with "
+            f"--host; ignored here",
+            file=sys.stderr,
+        )
     handlers = {
         "create": _sleeper_create,
         "list": _sleeper_list,
@@ -896,8 +903,29 @@ def _cmd_sleeper(args: argparse.Namespace) -> int:
         return 1
 
 
+def _remote(args: argparse.Namespace, op: str, op_args: dict[str, object]) -> int:
+    """Run ``op`` on the peer ``--host`` names, through this host's bridge (#86)."""
+    request = sleeper_request.Request(peer=args.host, op=op, args=op_args, timeout=args.timeout)
+    return sleeper_request.run(request, as_json=bool(getattr(args, "json", False)))
+
+
 def _sleeper_create(args: argparse.Namespace) -> int:
     """Record a sleeper. It starts asleep; nothing is launched."""
+    if args.host is not None:
+        # Sent as typed: `~`, `--cwd` and `--idle-timeout` mean something else there.
+        return _remote(
+            args,
+            "create",
+            {
+                "name": args.name,
+                "cwd": args.cwd,
+                "permission_mode": args.permission_mode,
+                "model": args.model,
+                "idle_timeout": args.idle_timeout,
+                "trust": args.trust,
+                "claude_args": list(args.claude_args),
+            },
+        )
     return sleeper_ops.create(
         StateStore(),
         sleeper_ops.CreateArgs(
@@ -915,6 +943,8 @@ def _sleeper_create(args: argparse.Namespace) -> int:
 
 
 def _sleeper_list(args: argparse.Namespace) -> int:
+    if args.host is not None:
+        return _remote(args, "list", {})
     store = StateStore()
     if args.json:
         json.dump(sleeper_ops.list_records(store), sys.stdout, indent=2)
@@ -924,11 +954,19 @@ def _sleeper_list(args: argparse.Namespace) -> int:
 
 
 def _sleeper_wake(args: argparse.Namespace) -> int:
+    if args.host is not None:
+        return _remote(args, "wake", {"name": args.name})
     return sleeper_ops.wake(StateStore(), args.name, print)
 
 
 def _sleeper_attach(args: argparse.Namespace) -> int:
-    """``tmux attach`` to the sleeper's current session, whatever its generation."""
+    """``tmux attach`` to the sleeper's current session, whatever its generation.
+
+    With ``--host`` it prints the command to run instead: the bridge carries
+    frames, not a terminal (#86, R7).
+    """
+    if args.host is not None:
+        return sleeper_request.attach(args.host, args.name)
     record = StateStore().sleepers.read(args.name)
     if record is None:
         raise SleeperError(f"there is no sleeper named {args.name!r}")
@@ -964,10 +1002,14 @@ def _sleeper_activity(_args: argparse.Namespace) -> int:
 
 
 def _sleeper_sleep(args: argparse.Namespace) -> int:
+    if args.host is not None:
+        return _remote(args, "sleep", {"name": args.name})
     return sleeper_ops.sleep(StateStore(), args.name, print)
 
 
 def _sleeper_retire(args: argparse.Namespace) -> int:
+    if args.host is not None:
+        return _remote(args, "retire", {"name": args.name})
     return sleeper_ops.retire(StateStore(), args.name, print)
 
 
@@ -1281,8 +1323,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_create.add_argument(
         "--idle-timeout",
-        default=str(DEFAULT_IDLE_TIMEOUT_S),
-        help="Idle time before it sleeps: seconds, or 15m / 1h (default: 900)",
+        default=None,
+        help=f"Idle time before it sleeps: seconds, or 15m / 1h (default: "
+        f"{DEFAULT_IDLE_TIMEOUT_S})",
     )
     p_slist = sleeper_sub.add_parser("list", help="Show every sleeper and its record")
     p_slist.add_argument("--json", action="store_true", help="Emit the records as JSON")
@@ -1299,6 +1342,25 @@ def build_parser() -> argparse.ArgumentParser:
         "sleep", help="Put a sleeper to sleep at the end of its turn (stops its background work)"
     )
     p_sleep.add_argument("name")
+    for p_op in (p_create, p_slist, p_retire, p_wake, p_sleep, p_attach):
+        p_op.add_argument(
+            "--host",
+            metavar="PEER",
+            help="Run it on a conjoined peer instead, through this host's bridge: PEER is "
+            "its host label (the @host suffix `spanreed list` shows). Arguments are sent as "
+            "typed. Off on the peer until `spanreed sleeper remote-access on` is run there",
+        )
+    for p_op in (p_create, p_slist, p_retire, p_wake, p_sleep):
+        p_op.add_argument(
+            "--timeout",
+            type=float,
+            default=None,
+            metavar="S",
+            help="With --host: how long to wait, and how long the request lives "
+            f"(default {sleeper_request.DEFAULT_TIMEOUT_S:.0f}s, "
+            f"{sleeper_request.RETIRE_TIMEOUT_S:.0f}s for retire; at most "
+            f"{sleeper_request.MAX_LIFETIME_S}s)",
+        )
     p_remote = sleeper_sub.add_parser(
         "remote-access",
         help="Show, or turn on or off, whether conjoined machines may manage sleepers here "

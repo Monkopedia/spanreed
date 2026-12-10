@@ -218,7 +218,7 @@ _HOST_FILENAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 """Host labels that are safe to use as a ``peers/<host>.json`` filename.
 
 Deliberately the same shape the bridge validates a peer's self-declared label
-against (``bridge._is_valid_host``), minus the length cap, and enforced a second
+against (``bridge.is_valid_host``), minus the length cap, and enforced a second
 time here because this module turns the label into a **path**. A label with a
 ``/`` or a leading ``.`` would escape the peers directory; this module must not
 depend on another module having checked first.

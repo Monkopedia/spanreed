@@ -8,8 +8,10 @@ Two kinds of harness, both in-process:
   into, with everything the bridge sends captured, for the cases where what
   matters is the exact frames and their order.
 
-The requester's CLI is stage 3, so a request is written into the spool here
-the way that CLI will write it (``docs/protocol.md``, the request file).
+Most tests write a request into the spool directly, the way the CLI does
+(``docs/protocol.md``, the request file), to control it exactly.
+``TestTheHostCommands`` runs the stage 3 CLI itself, ``spanreed sleeper ...
+--host``, over a real pair.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import errno
 import io
 import json
 import os
+import socket
 import threading
 import time
 import uuid
@@ -29,7 +32,7 @@ from typing import IO, Any, cast
 
 import pytest
 
-from spanreed import bridge, sleeper_ops
+from spanreed import bridge, cli, sleeper_ops
 from spanreed.bridge import Bridge
 from spanreed.sleeper_remote import RequestRecord, Target, Worker
 from spanreed.store import StateStore, pid_start_time
@@ -60,7 +63,7 @@ def spool_request(
     suffix: str = ".json",
     request_id: str | None = None,
 ) -> str:
-    """Write a request into ``sleeper-ops/out/<peer>/`` as the stage 3 CLI will."""
+    """Write a request into ``sleeper-ops/out/<peer>/`` as the ``--host`` CLI does."""
     request_id = request_id or uuid.uuid4().hex
     now = datetime.now(UTC)
     spool = store.root / "sleeper-ops" / "out" / peer
@@ -330,6 +333,107 @@ class TestRoundTrip:
         registry = after[kinds.index("registry")]
         assert "agent-nap" in [a["agent_id"] for a in registry["agents"]]
         assert after[kinds.index("sleeper-op-result")]["outcome"] == "ok"
+
+
+class TestTheHostCommands:
+    """``spanreed sleeper ... --host`` end to end: CLI, spool, two bridges, target (stage 3)."""
+
+    @pytest.fixture
+    def pair(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pair:
+        pair = Pair(tmp_path)
+        # The CLI runs on host A: its state root is A's.
+        monkeypatch.setenv("SPANREED_STATE_ROOT", str(pair.store_a.root))
+        monkeypatch.delenv("SPANREED_AGENT_NAME", raising=False)
+        monkeypatch.delenv("CLAUDE_PID", raising=False)
+        return pair
+
+    @staticmethod
+    def _attached(store: StateStore) -> None:
+        def ready() -> bool:
+            link = store.read_peer_link("hostB")
+            return link is not None and link.peer_features == ["sleeper-ops"]
+
+        _wait(ready)
+
+    def test_create_list_and_retire_over_the_bridge(
+        self, pair: Pair, tools: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        pair.store_b.set_sleeper_remote_access(tools)
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        with running(*pair.link()):
+            self._attached(pair.store_a)
+            code = cli.main(
+                ["sleeper", "create", "--host", "hostB", "--name", "nap", "--cwd", str(proj),
+                 "--permission-mode", "plan"]
+            )  # fmt: skip
+            out = capsys.readouterr().out
+            assert code == 0, out
+            assert "[hostB] created sleeper nap (agent-nap), ASLEEP" in out
+            # The registry frame came ahead of the result: mirrored by the time it returned.
+            assert "agent-nap@hostB" in [a.agent_id for a in pair.store_a.list_agents()]
+
+            assert cli.main(["sleeper", "list", "--host", "hostB"]) == 0
+            out = capsys.readouterr().out
+            assert out.startswith("[hostB] nap  ASLEEP  (agent-nap)\n")
+            assert all(line.startswith("[hostB] ") for line in out.splitlines())
+
+            assert cli.main(["sleeper", "list", "--host", "hostB", "--json"]) == 0
+            records = json.loads(capsys.readouterr().out)
+            assert [(r["name"], r["cwd"]) for r in records] == [("nap", str(proj))]
+
+            assert cli.main(["sleeper", "attach", "--host", "hostB", "nap"]) == 2
+            assert capsys.readouterr().out.startswith("[hostB] sleeper nap is asleep")
+
+            assert cli.main(["sleeper", "retire", "--host", "hostB", "nap"]) == 0
+            capsys.readouterr()
+            assert pair.store_b.sleepers.read("nap") is None
+            assert "agent-nap@hostB" not in [a.agent_id for a in pair.store_a.list_agents()]
+
+        assert list((pair.store_a.root / "sleeper-ops" / "out" / "hostB").iterdir()) == []
+        events = [(e["event"], e["op"]) for e in audit(pair.store_b)]
+        assert events == [
+            ("received", "create"), ("done", "create"),
+            ("received", "list"), ("done", "list"),
+            ("received", "list"), ("done", "list"),
+            ("received", "list"), ("done", "list"),
+            ("received", "retire"), ("done", "retire"),
+        ]  # fmt: skip
+        assert all(e["requested_by"].endswith(f" on {socket.gethostname()}")
+                   for e in audit(pair.store_b) if e["event"] == "received")  # fmt: skip
+
+    def test_a_failure_there_is_exit_1_with_its_message(
+        self, pair: Pair, tools: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        pair.store_b.set_sleeper_remote_access(tools)
+        with running(*pair.link()):
+            self._attached(pair.store_a)
+            assert cli.main(["sleeper", "wake", "--host", "hostB", "ghost"]) == 1
+        # The bridges log to stderr too; the CLI's own lines are the prefixed ones.
+        err = [x for x in capsys.readouterr().err.splitlines() if x.startswith("[hostB]")]
+        assert err == ["[hostB] spanreed sleeper wake: there is no sleeper named 'ghost'"]
+
+    def test_the_switch_off_there_is_exit_4(
+        self, pair: Pair, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with running(*pair.link()):
+            self._attached(pair.store_a)
+            assert cli.main(["sleeper", "list", "--host", "hostB"]) == 4
+        err = [x for x in capsys.readouterr().err.splitlines() if x.startswith("[hostB]")]
+        assert err == [
+            "[hostB] refused: remote sleeper management is turned off on hostB.",
+            "[hostB]   To turn it on, run this ON hostB, in a terminal:  "
+            "spanreed sleeper remote-access on",
+        ]
+
+    def test_after_the_link_stops_nothing_is_sent(
+        self, pair: Pair, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with running(*pair.link()):
+            self._attached(pair.store_a)
+        assert cli.main(["sleeper", "list", "--host", "hostB"]) == 2
+        assert "Nothing was sent." in capsys.readouterr().err
+        assert not list((pair.store_a.root / "sleeper-ops" / "out" / "hostB").glob("*.json"))
 
 
 # --------------------------------------------------- the target's thread model

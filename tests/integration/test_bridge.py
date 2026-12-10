@@ -34,7 +34,7 @@ from spanreed.store import StateStore, peer_link_state, pid_start_time
 
 # Aliased once so the private stays private — same pattern as test_cli.py's
 # `_parse_since`: one alias costs a single ignore instead of one per call site.
-_is_valid_host = bridge._is_valid_host  # pyright: ignore[reportPrivateUsage]
+is_valid_host = bridge.is_valid_host
 
 
 def _wait(cond: Callable[[], bool], timeout: float = 5.0) -> None:
@@ -236,7 +236,7 @@ class TestPeerHostValidation:
         ["kaladin", "adolin.lan", "host-1", "my_box", "a", "A1.b-c_d.example.com"],
     )
     def test_plausible_hostnames_are_accepted(self, host: str) -> None:
-        assert _is_valid_host(host)
+        assert is_valid_host(host)
 
     @pytest.mark.parametrize(
         "host",
@@ -255,7 +255,7 @@ class TestPeerHostValidation:
         ],
     )
     def test_metacharacters_and_malformed_are_rejected(self, host: str) -> None:
-        assert not _is_valid_host(host)
+        assert not is_valid_host(host)
 
     def test_peer_claiming_star_gets_no_third_host_mail(self, tmp_path: Path) -> None:
         """The reproduction this fix exists for, driven end to end.

@@ -215,6 +215,31 @@ Still open:
   - *Which answers get the registry frame ahead of them.* Every answer to a `create` or `retire`,
     whatever its outcome, including one answered from its record. An extra registry frame is
     harmless; deciding by outcome would add a case.
+- **Stage 3's questions, on the requester's `--host` commands** (resolved: owner, 2026-12-10,
+  recorded in #86's comment of that date). The coder stopped on these before building; each
+  answer is the recommendation it was offered, and all are built. Design in `architecture.md`,
+  "The commands".
+  - *A reply the requester can't read* (an unknown outcome, or fields missing or garbled):
+    print whatever text it has, prefixed, plus a line naming the problem; exit 1 if it carries
+    a non-zero integer `exit`, otherwise 3. Never 0.
+  - *`requested_by`*: the agent id only when anchored, by `SPANREED_AGENT_NAME` or a registry
+    row matching `$CLAUDE_PID`; otherwise `"<user> on <hostname>"`.
+  - *`attach --host`* is in stage 3: asleep prints `[PEER] sleeper X is asleep…` and the
+    `wake --host` command, exit 2; no such sleeper passes the target's list through, exit 1;
+    an answer other than `ok` exits as `list` would.
+  - *`list --host --json` not `ok`*: nothing on stdout, the target's text prefixed on stderr,
+    the mapped exit.
+  - *Ctrl-C while waiting*: as designed, the request stays in the spool and expires on its own;
+    it prints "request X left in the spool; it expires at T", exits 3, no traceback.
+  - *`--permission-mode` with `--host`*: the local static check stays, exit 2.
+  - The small points, taking the coder's defaults: `--timeout` more than 0 and at most 600,
+    else exit 2; "this machine" is `socket.gethostname()`; the target's stdout and stderr go
+    to ours, prefixed; `--host` must pass the `hello` label check, else exit 2.
+- **`--timeout` without `--host`** (resolved: owner, 2026-12-10, PR #154 comment
+  https://github.com/Monkopedia/spanreed/pull/154#issuecomment-7601866426). Stage 3 first
+  refused it, exit 2, a call the answers above did not cover. The owner: a **warning, and the
+  local command continues**. The warning goes to stderr and says `--timeout` only applies with
+  `--host`; it is not refused. Built.
 - **Default-on after a few releases?** Deferred by the owner on 2026-11-25: "that sounds fine for
   now, maybe after a few releases we turn it on by default". Revisit once remote management has
   shipped and been used. Turning it on by default would also turn on what "What turning it on

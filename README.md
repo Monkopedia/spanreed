@@ -143,8 +143,10 @@ Things to know:
 - **No ssh agent inside a sleeper.** It starts from a clean environment, so
   `git push` over ssh from inside one fails.
 
-Mail reaches a sleeper on another host over `conjoin` and wakes it there, but
-creating or managing one remotely is not built yet (#86). Design:
+Mail reaches a sleeper on another host over `conjoin` and wakes it there.
+Managing one remotely, `spanreed sleeper ... --host PEER` (#86), is built but has
+not yet been run between real hosts, and stays off until
+`spanreed sleeper remote-access on` is run on the managed host. Design:
 [docs/architecture.md](docs/architecture.md#sleepers-agents-that-sleep-and-wake-on-mail).
 
 ## How it works
