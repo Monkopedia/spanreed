@@ -463,14 +463,19 @@ open.** Each has a recommendation, and the design is written as if each one is t
   "persists in the conversation trajectory"). The alternative, committing when the hook writes
   its output, is simpler, but a cancelled or failed call then loses its mail: nothing would
   announce it again and the waker would never ring. Whether Stop fires on a cancel, and with
-  which reason, is not measured.
+  which reason, is not measured. A pending notice also records the conversation it went to, and
+  only events from that conversation settle it. This matters because hooks fire for
+  conversations the screen does not show (measured). The notice is printed and flushed before it
+  is recorded as pending, so a hook cut off in between costs only a duplicate.
 - **G16. The hook's cost on every model call.** The hook is a Python process, about 105 ms each
   (measured by #147's reviewer, `spanreed --help`, 5 runs), so about 0.8 s per turn at the 8 model
   calls Test 15 measured in one turn. *Recommendation: a POSIX `sh` shim as the hook command.*
   It compares the inbox's size (`stat -c %s`; GNU, and Linux is G13's scope) with a one-line
-  `agy/<pid>.fast` file, which the Python hook writes as the size when nothing is pending, and
-  empty otherwise. When the two match, it prints `{}` and exits. Otherwise it `exec`s the Python
-  hook. Being `exec`ed keeps the hook's parent `agy`, as the identity check needs. Most model calls
+  `agy/<pid>.fast`. `.fast` holds exactly the record's `inbox_size_seen` while no notice is
+  pending, and is empty otherwise. It is emptied before any record write that sets a pending
+  notice or nulls `inbox_size_seen`, and written only after a record write that sets it, so a
+  failed write leaves it empty, which is safe. When the size matches a non-empty `.fast`, the
+  shim prints `{}` and exits. Otherwise it `exec`s the Python hook. Being `exec`ed keeps the hook's parent `agy`, as the identity check needs. Most model calls
   then cost a shell start, not a Python one (not measured). The alternative is to accept 0.8 s per
   turn and keep one hook program. That is simpler and costs latency on every turn of every
   `agy` session. Either way, Stop and SessionStart stay in Python, since they run once per turn

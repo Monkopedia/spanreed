@@ -25,8 +25,8 @@ sleeper-ops/in/<peer>/  one idempotency record per request a peer asked this hos
 logs/sleeper-ops.jsonl  audit log of every remote sleeper operation this host received (#86)
 agy/<pid>.json          one record per `spanreed agy` session (#140; designed, not built)
 agy/<pid>.token         that session's CSRF token; deleted when agy exits
-agy/<pid>.lock          that session's flock, for `announced_through`
-agy/<pid>.fast          the inbox size the PreInvocation shim may skip at; empty while a notice is pending
+agy/<pid>.lock          that session's flock; every write to its record is made under it
+agy/<pid>.fast          exactly the record's inbox_size_seen while no notice is pending; empty otherwise
 agy/<pid>.log           that session's waker log. Never the token.
 ```
 
@@ -276,7 +276,8 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   "conversation_seen_at": "2026-12-10T19:58:03Z",
   "conversation_seen_by": "SessionStart",
   "announced_through": "<msg_id or null>",
-  "notice_pending": {"through": "<msg_id>", "invocation_num": 3},
+  "notice_pending": {"through": "<msg_id>", "invocation_num": 3,
+                     "conversation_id": "b9433e85-5a8e-420a-9036-db1f736bf839"},
   "inbox_size_seen": 48213,
   "rings_undelivered": 0,
   "last_ring_at": "2026-12-10T19:58:49Z"
@@ -303,18 +304,28 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   first read is missed. `null` means the inbox was empty at launch, so every line is new. A
   `msg_id` no longer in the inbox also means every line is new.
 - `notice_pending` is the notice the PreInvocation hook last injected and has not yet seen run:
-  its last line (`through`) and its call's `invocation_num`. A later PreInvocation in the same
-  turn, or Stop with `NO_TOOL_CALL`, commits it (`announced_through` = `through`). Stop with any
-  other reason, or a PreInvocation with `invocationNum` 0, rolls it back (sets it to `null`).
-  The launcher sets it to `null`. The waker counts pending lines as undelivered.
+  its last line (`through`), its call's `invocation_num`, and the `conversation_id` it went to.
+  The hook records it only after it has printed and flushed the notice, and only within its 3 s
+  deadline. Only events from that conversation settle it. A PreInvocation with a higher
+  `invocationNum`, or Stop with `NO_TOOL_CALL`, commits it (`announced_through` = `through`).
+  Stop with any other reason, a PreInvocation with any other `invocationNum` (0, equal, or
+  lower), or a change of the recorded conversation, rolls it back: it is set to `null`, and so is
+  `inbox_size_seen`. Events from a conversation that is neither the recorded one nor the newly
+  open one are ignored (`architecture.md`, "The conversation rule"). The launcher sets it to
+  `null`. The waker counts pending lines as undelivered.
 - `inbox_size_seen` is the inbox's size when the marker, committed or pending, was last brought to
   the inbox's end. It is written only in that same record write. A rollback sets it to `null`,
-  and so does the launcher. The PreInvocation hook exits early only when the inbox's size equals
-  it **and** `notice_pending` is `null`.
-- `rings_undelivered` counts rings sent since the last commit, whatever they answered. At 3, the
-  waker sets `wake` to `off` (G14). `last_ring_at` is when the last ring went out, which the
-  waker's backoff (15 s, 60 s, 240 s) counts from. The waker writes both, and a hook resets
-  `rings_undelivered` to 0 when it commits.
+  and so does the launcher. The Python hook exits early only when `notice_pending` is `null`,
+  `inbox_size_seen` is not `null`, and the inbox's size equals it.
+- `.fast` mirrors that condition for the shim. Before any record write that sets
+  `notice_pending` or sets `inbox_size_seen` to `null`, `.fast` is emptied. It is written, with
+  `inbox_size_seen`, only after a record write that leaves `notice_pending` `null` and
+  `inbox_size_seen` set. So it is always either empty or equal to the record's value
+  (`architecture.md`, "Invariants", 3).
+- `rings_undelivered` counts rings sent since the count last went back to 0, whatever they
+  answered. It goes back to 0 when a hook commits, and whenever a writer sees nothing past the
+  marker and nothing pending. At 3, the waker sets `wake` to `off` (G14). `last_ring_at` is when
+  the last ring went out, which the waker's backoff (15 s, 60 s, 240 s) counts from.
 - **Every write to this record**, by any writer, is a read-modify-write of the whole record under
   `agy/<pid>.lock`, then an atomic rename. The hooks wait at most 2 s for the lock, then output
   `{}` and change nothing.

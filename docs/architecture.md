@@ -632,12 +632,13 @@ SessionStart tells the person in one line, as `metadata.user_markdown` with an e
 `systemMessage`, so the model reads nothing: "spanreed: this session is not on the bus; start it
 with `spanreed agy`" (rule 7).
 
-- **SessionStart** records the `conversationId` from its stdin in the session record. It answers
+- **SessionStart** records the `conversationId` from its stdin in the session record, subject to
+  the conversation rule below. It answers
   with `injectSteps`: one `systemMessage` carrying what Claude's `session-start` injects (the
   agent's id, the bus topology, the policy), worded for `agy`, with a note on what a doorbell is.
-- **Stop** records the `conversationId` if it changed. A resumed conversation (`--conversation`,
-  `-c`, `/resume`) fires no SessionStart (measured), so its first turn's Stop is where it becomes
-  known. It also commits or rolls back a pending notice (see "Delivery"). Stop runs once per
+- **Stop** records the `conversationId` if it changed, subject to the conversation rule below. A
+  resumed conversation (`--conversation`, `-c`, `/resume`) fires no SessionStart (measured), so
+  its first turn's Stop is where it becomes known. It also commits or rolls back a pending notice (see "Delivery"). Stop runs once per
   turn, so it costs little.
 - **PreInvocation** runs before every model call, through a small `sh` shim (G16). It settles the previous notice and injects a
   notice of new mail, which is the only way mail gets delivered (see "Delivery"). It exits early
@@ -717,23 +718,100 @@ Delivery has two parts, and only one of them is trusted to say the mail arrived:
   conversation, so that the turn's first PreInvocation delivers the mail. The waker never
   decides that a ring delivered anything, and never writes the marker.
 
-**The marker is committed only once the call is known to have run (G15).** A notice the hook
-writes is not yet delivered. The model call it was injected into may never run: the person may
-cancel the turn, or the call may fail (quota, a 429, the network, a server error). So the hook
-keeps two values:
+#### Invariants
+
+The delivery design guarantees three things. Each is stated with why every path keeps it. A
+change to any rule below must keep all three.
+
+1. **Mail is marked delivered only if a notice naming it reached a model call in the recorded
+   conversation, and that call is known to have run.** Only the hooks write
+   `announced_through`; the waker never does, and the launcher sets only the starting point,
+   which excludes pre-launch mail by design. The hooks move it only by **committing** a
+   `notice_pending`. A pending notice is recorded only **after** its output was printed and
+   flushed, and only within the hook's deadline (below). It carries the conversation id it was
+   injected into. It is committed only by a later event **from that same conversation** that
+   shows the call ran: a PreInvocation with a higher `invocationNum`, or Stop with
+   `NO_TOOL_CALL`. Every other event either rolls it back or is ignored (the tables below), and
+   rolling back never moves the marker. A crash at any point leaves either no pending notice
+   (a duplicate later) or a pending one that the next event settles. What this cannot cover is
+   `agy` itself: that `injectSteps` reaches the current call is documented but not measured
+   (item 1 of "Not verified yet"), and so is how `agy` numbers a retried call (item 4).
+2. **Undelivered mail never sits under `wake: on` past the ring limit while the recorded
+   conversation is idle.** Every 2 s the waker looks for mail past the committed marker,
+   pending lines included. With the conversation idle, or its status unreadable, it rings
+   unless the backoff forbids, and each ring counts. The count goes back to 0 only when a hook
+   commits, or when nothing at all is past the marker and nothing is pending, so mail that is
+   still undelivered cannot reset it. After 3 rings (15 s, 60 s, 240 s apart) wake is `off`. A
+   dead waker reads `waker_dead`, and a broken hook never commits, so its rings run out too.
+   The remaining states in which mail waits are not `on`: `starting`, `no_conversation`,
+   `held`, `off`, `waker_dead`. **One exception, stated:** while `runState` reads `RUNNING`
+   (a long turn, or perhaps a permission prompt; not measured), mail waits under `on` until
+   that turn's next model call. Nothing can deliver it sooner.
+3. **The shim skips exactly when the Python hook would.** The Python hook skips only when
+   `notice_pending` is `null`, `inbox_size_seen` is not `null`, and the inbox's size equals
+   it. `inbox_size_seen` is written only in the record write that brings the marker, pending or
+   committed, to the inbox's end, and inboxes are append-only, so an equal size means nothing
+   is past the marker. `agy/<pid>.fast` holds exactly that `inbox_size_seen` while
+   `notice_pending` is `null`, and is empty otherwise. Any record write that sets a pending
+   notice, or sets `inbox_size_seen` to `null`, is preceded by emptying `.fast`. `.fast` is
+   written only **after** a record write that leaves `notice_pending` `null` and
+   `inbox_size_seen` set. So `.fast` is always either empty or equal to the record's value. A
+   failed or interrupted `.fast` write leaves it empty, and then the shim runs Python, which is
+   safe. The shim skips when the size equals a non-empty `.fast`: the same condition.
+
+#### Committing a notice (G15)
+
+A notice the hook writes is not yet delivered. The model call it was injected into may never
+run: the person may cancel the turn, or the call may fail (quota, a 429, the network, a server
+error). So the hooks keep two values:
 
 - **`announced_through`**, the committed marker;
-- **`notice_pending`**, the last line of the notice it just injected (`through`), plus that call's
-  `invocationNum`.
+- **`notice_pending`**, the last line of the notice just injected (`through`), plus that call's
+  `invocationNum` and `conversation_id`.
 
-The hook settles a pending notice on the next event it sees:
+**The PreInvocation hook, in order:**
 
-| Next event | Meaning | Pending notice |
+1. Start a 3 s deadline. The `hooks.json` timeout is 5 s.
+2. Take `agy/<pid>.lock`, waiting at most 2 s. If it cannot, print `{}` and stop.
+3. Apply the conversation rule (below). If the event is ignored, print `{}` and stop.
+4. Settle any pending notice (the table below).
+5. Find the lines past the committed marker. If there are none, write the record, then `.fast`,
+   then print `{}`.
+6. If the deadline has passed, print `{}` and record nothing. The mail stays undelivered.
+7. **Print and flush the notice.**
+8. Empty `.fast`, then write the record with `notice_pending` and `inbox_size_seen`.
+
+A crash or kill between steps 7 and 8 leaves the notice unrecorded, so it is announced again:
+a duplicate, never a loss. The output is complete before the record claims it, and the deadline
+keeps the hook well inside `agy`'s timeout, so a notice is never recorded as pending when its
+output was cut off by that timeout.
+
+**Settling**, for events from the recorded conversation:
+
+| Event | Meaning | Pending notice |
 |---|---|---|
-| PreInvocation with a higher `invocationNum` | the call ran and the turn went on | **committed**: `announced_through` = `through` |
+| PreInvocation with `invocationNum` higher than the pending one's | the call ran and the turn went on | **committed**: `announced_through` = `through` |
 | Stop with `terminationReason` `NO_TOOL_CALL` | the call ran and was the turn's last | **committed** |
 | Stop with any other reason (`USER_CANCELED`, `ERROR`, ...) | the call may not have run | **rolled back**: the lines are undelivered again |
 | PreInvocation with `invocationNum` 0 | a new turn, so the last turn's Stop was missed | rolled back, then re-announced in this call |
+| PreInvocation with any other `invocationNum` (equal, or lower and not 0) | numbering this design does not expect | rolled back, then re-announced in this call |
+
+**The conversation rule.** Hooks fire for conversations the screen does not show, in the same
+process: Test 15 saw PreInvocation and Stop for a cleared conversation. Subagents may do the
+same (not measured). So every hook compares the event's `conversationId` with the recorded
+one:
+
+- **Same:** handled as above.
+- **Different, and `agy` holds that conversation's presence lock but not the recorded one's:**
+  this is the conversation the screen now shows, after `/clear` or `/resume`. Measured for
+  `/clear` and for `--conversation` at launch: the open conversation's lock is held, and `/clear`
+  releases the old one. `/resume` inside the TUI is item 9 of "Not verified yet". The hook rolls back
+  any pending notice, records the new conversation, and then handles the event as "same".
+- **Anything else** (the lock is not held, or both are held, or the locks cannot be read):
+  ignored. The event neither injects, nor settles, nor re-records, and its hook prints `{}`.
+
+The waker rings only the recorded conversation, after the presence-lock check described under
+"Which conversation".
 
 A rolled-back notice may still reach the model. The hooks document says a `systemMessage`
 "persists in the conversation trajectory across turns", which suggests a cancelled call's
@@ -745,9 +823,10 @@ until that turn: the waker treats pending lines as undelivered, so an idle conve
 stuck pending notice is rung, and the turn that ring starts settles it.
 
 **Every state is in the record, and each field has one owner.** The hooks (PreInvocation and
-Stop) own `announced_through`, `notice_pending` and `inbox_size_seen`. The waker owns
-`last_ring_at` and `rings_undelivered`, with one exception: a hook resets `rings_undelivered`
-to 0 when it commits. Every change is a read-modify-write of the whole record under `agy/<pid>.lock`, so a
+Stop) own `announced_through`, `notice_pending`, `inbox_size_seen` and `.fast`. The waker owns
+`last_ring_at` and `rings_undelivered`, with one exception: `rings_undelivered` goes back to 0
+when a hook commits, and also, by whichever writer sees it, whenever nothing is past the marker
+and nothing is pending. Every change is a read-modify-write of the whole record under `agy/<pid>.lock`, so a
 waker's increment never overwrites a hook's reset. The launcher sets the first values: the
 marker is the inbox's last line, read before it writes the row, so mail from before the launch
 is not replayed (the same as a Claude session's `tail -n 0`), and mail that lands between the
@@ -786,7 +865,10 @@ answers. That delay is accepted: the person is at the screen.
 **Retries, and when it gives up.** A ring that does not lead to delivery looks the same whatever
 went wrong: a non-200, a 200 that started no turn, or a turn whose hook did not run. The
 conversation is still idle and the mail still undelivered. So the waker rings again after 15 s,
-then 60 s, then 240 s. When the hook commits, the backoff resets. **After 3 rings in a row
+then 60 s, then 240 s. The count and the backoff go back to the start when a hook commits, or
+when nothing is past the marker and nothing is pending. That covers a ring sent on a stale
+IDLE just before a Stop commits: its turn finds nothing to deliver, and the count does not
+linger at 1 (invariant 2). **After 3 rings in a row
 without delivery**, whatever each answered, `wake` becomes `off`. The note gives what the last
 ring got: its HTTP status and body, or "accepted (200) but no turn delivered the mail". It stays
 `off` until `spanreed agy` is run again (G14), and the note says so. `spanreed list` and
@@ -803,11 +885,15 @@ ring got: its HTTP status and body, or "accepted (200) but no turn delivered the
   duplicate. It is left out, because a single writer is what keeps this design simple (G7).
 - A re-announcement after a rollback (above).
 
-**When the hook breaks, it fails safe.** It waits at most 2 s for `agy/<pid>.lock`. After that it
-writes `{}` and changes nothing. `hooks.json` gives it a timeout of 5 s. `agy`'s default is 30 s,
-and a hook that times out, exits non-zero or writes bad JSON "fails open": it is logged and
-ignored (documented). Whether output written after a timeout is dropped was not measured. In
-every such case the marker does not move, so the mail is still undelivered and the waker rings.
+**When the hook breaks, it fails safe.** It waits at most 2 s for `agy/<pid>.lock` and keeps to a
+3 s deadline; past either, it writes `{}` and records nothing. `hooks.json` gives it a timeout of
+5 s. `agy`'s default is 30 s, and a hook that times out, exits non-zero or writes bad JSON "fails
+open": it is logged and ignored (documented). Whether output written after a timeout is dropped
+was not measured. Because a pending notice is recorded only after its output is printed and
+flushed (step 7 before step 8), a hook that dies or is cut off before step 8 has recorded
+nothing, and one that dies after it has already handed over complete output. So in every such
+case nothing undelivered is committed: the mail is still undelivered, the waker rings, and at
+worst the agent sees the notice twice.
 A hook that is broken for good therefore costs 3 rings, the turns they start, and then `off`,
 with the mail shown nowhere until `recv_messages` is called. That is bad, but it is not silent:
 the bus says `off`. A full disk is the same: the record's rename fails, and the marker stays.
@@ -821,15 +907,13 @@ What this costs, honestly:
 - **A hook process before every model call.** It is a Python process. `spanreed --help` takes
   about 105 ms on kaladin (5 runs, measured by #147's reviewer), and Test 15 measured 8
   PreInvocations in one turn. That is about **0.8 s of serial delay per turn**, on the path of
-  every model call (hooks are synchronous, documented). The hook exits early only when the
-  inbox's size equals `inbox_size_seen`, **and** no notice is pending, **and** nothing is past
-  the marker. `inbox_size_seen` is written only in the same record write that brings the marker
-  (committed or pending) to the inbox's end, and it is set to `null` on a rollback. It starts as
-  `null`, so the first call always reads the inbox. **The shim (G16):** the PreInvocation
-  command is a POSIX `sh` script that compares the inbox's size with `agy/<pid>.fast`, a
-  one-line copy of that size that the Python hook writes only when nothing is pending. On a
-  match it prints `{}` and exits without starting Python; otherwise it `exec`s the Python hook,
-  which keeps the hook's parent `agy`. How much this saves was not measured.
+  every model call (hooks are synchronous, documented). The Python hook exits early only under
+  invariant 3's condition. `inbox_size_seen` starts as `null`, so the first call always reads
+  the inbox. **The shim (G16):** the PreInvocation command is a POSIX `sh` script that compares
+  the inbox's size with `agy/<pid>.fast`. On a match with a non-empty `.fast` it prints `{}` and
+  exits without starting Python. Otherwise it `exec`s the Python hook, which keeps the hook's
+  parent `agy`. `.fast` follows invariant 3's write order exactly, so the shim and the Python
+  hook skip in the same cases. How much this saves was not measured.
 - **It rests on `injectSteps` reaching the current call**, at every `invocationNum`. The hooks
   document says so, but it was not measured (every probe hook returned `{}`). If `agy` rejects
   the output, it fails open, and the next event's settling rule cannot tell. A rejected notice
@@ -1010,26 +1094,32 @@ In the order to test them when this is built. The first is what the delivery des
 2. Whether the MCP server inherits `SPANREED_AGY_SESSION` (see "How the session's processes
    know its id").
 3. `runState` while a permission prompt or `ask_question` is waiting (see "Status").
-4. **A cancelled turn and a failed model call.** Does Stop fire on Esc or Ctrl-C, and with
+4. **A cancelled turn, a failed model call, and a retried one.** Does `agy` retry a failed call
+   (a 429, say) as a new invocation with a higher `invocationNum`? If it does, that number
+   would commit a notice whose call failed, unless the retry carries the same injected step. Does Stop fire on Esc or Ctrl-C, and with
    which `terminationReason`? Does a quota error, a 429 or a server error end in Stop with
    `ERROR`? Is a cancelled call's injected `systemMessage` kept in the trajectory, so that a
    later call carries it? The test: cancel a turn right after PreInvocation, or force a model
    error, then check whether the next call contains the notice.
-5. What `agy` does with hook output written after the hook's timeout.
-6. The hook's real cost per model call, with the shim (G16) and without it.
-7. Whether a plugin installed globally with `agy plugin install` loads its hooks and MCP server
+5. **Hooks for other conversations in the same process.** Do subagent calls fire the hooks, and
+   with which `conversationId`? Does a subagent hold its own presence lock? The conversation
+   rule ignores any event it cannot place, but the cost if subagents share the parent's id is
+   not known.
+6. What `agy` does with hook output written after the hook's timeout.
+7. The hook's real cost per model call, with the shim (G16) and without it.
+8. Whether a plugin installed globally with `agy plugin install` loads its hooks and MCP server
    the way the workspace plugin measured here did.
-8. `/resume` inside the TUI. Only `--conversation` at launch and `/clear` were measured.
-9. Whether the server starts before an untrusted workspace's trust prompt is answered, which
+9. `/resume` inside the TUI. Only `--conversation` at launch and `/clear` were measured.
+10. Whether the server starts before an untrusted workspace's trust prompt is answered, which
    matters for the doctor's throwaway server.
-10. Mid-turn delivery under `queuedMessages: send-immediately`.
-11. The presence lock while subagents run (the waker holds the ring when it finds more than one
+11. Mid-turn delivery under `queuedMessages: send-immediately`.
+12. The presence lock while subagents run (the waker holds the ring when it finds more than one
     lock, or none).
-12. `/proc/locks` as the way to read the presence lock. The lock was measured with `flock -n`,
+13. `/proc/locks` as the way to read the presence lock. The lock was measured with `flock -n`,
     which takes the lock when it is free.
-13. A Google-account login (OAuth). Only an API key was used (G5).
-14. macOS (G13).
-15. Any `agy` version but 1.5.28.
+14. A Google-account login (OAuth). Only an API key was used (G5).
+15. macOS (G13).
+16. Any `agy` version but 1.5.28.
 
 ## Sleepers: agents that sleep and wake on mail
 
