@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from spanreed import cli, mcp_server
+from spanreed import agy_launcher, cli, mcp_server
 from spanreed.bridge import Bridge
 from spanreed.protocol import Agent
 from spanreed.sleepers import SleeperRecord
@@ -124,6 +124,21 @@ def _codex_worker(request: pytest.FixtureRequest) -> str:
     return worker.config.agent_id
 
 
+def _agy_launcher(_request: pytest.FixtureRequest) -> str:
+    """``spanreed agy`` up to the ``exec``: the row records the launcher's own pid,
+    which ``exec`` makes ``agy``'s."""
+    prepared = agy_launcher.prepare(
+        StateStore(),
+        name="lab",
+        agy_args=[],
+        cwd=Path.cwd(),
+        environ={},
+        which=lambda _n: "/opt/bin/agy",
+        version_check=lambda _p: agy_launcher.VersionCheck("1.5.28", True, None),
+    )
+    return prepared.record.agent_id
+
+
 def _mcp_register(_request: pytest.FixtureRequest) -> str:
     mcp_server.register_agent(name="m", working_dir="/m", pid=4444, agent_id="agent-mcp")
     return "agent-mcp"
@@ -147,6 +162,7 @@ TABLE: list[tuple[str, Callable[[pytest.FixtureRequest], str], dict[str, int]]] 
     ("mirrored @peer row", _mirror, _constant(os.getpid())),
     ("sleeper row, asleep", _sleeper, _constant(0)),
     ("codex worker", _codex_worker, _constant(os.getpid())),
+    ("an Antigravity session (spanreed agy)", _agy_launcher, _constant(os.getpid())),
     # OPEN, #39: whether the MCP tool should anchor on getppid() at server start
     # or require an explicit pid is undecided. This pins today's behaviour (the
     # caller's pid, unchecked) so that deciding #39 has to change this case.

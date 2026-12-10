@@ -7,6 +7,7 @@ State lives under ``~/.claude/spanreed/`` by default:
 - ``cursors/<id>``       — per-session "last-seen msg_id" markers.
 - ``peers/<host>.json``  — one record per cross-host bridge (see :class:`PeerLink`).
 - ``sleepers/<name>.json`` — one record per sleeper (see :mod:`spanreed.sleepers`).
+- ``agy/<pid>.json``     — one record per ``spanreed agy`` session (see :mod:`spanreed.agy_record`).
 
 Concurrency model: all registry mutations take an exclusive ``fcntl`` lock on
 ``registry.lock``. Inbox (and activity-log) appends take no lock. They are safe
@@ -51,9 +52,11 @@ from typing import Literal, cast
 from pydantic import BaseModel
 
 from spanreed._fsmode import open_private, private_dir, touch_private, write_private_text
+from spanreed.agy_record import AgyDir, overlay_wake
 from spanreed.protocol import (
     ActivityRecord,
     Agent,
+    AgyRow,
     Message,
     PeerLink,
     Status,
@@ -305,6 +308,7 @@ class StateStore:
         private_dir(self._cursors_dir)
         private_dir(self._peers_dir)
         self.sleepers = SleeperDir(self.root / "sleepers")
+        self.agy = AgyDir(self.root / "agy")
         self._registry_path = self.root / "registry.json"
         self._registry_lock_path = self.root / "registry.lock"
         self._config_path = self.root / "config.json"
@@ -344,6 +348,7 @@ class StateStore:
         agent_id: str | None = None,
         *,
         refuse_live_holder: bool = False,
+        agy: AgyRow | None = None,
     ) -> Agent:
         """Insert or update an agent in the registry. Returns the (refreshed) Agent.
 
@@ -364,6 +369,12 @@ class StateStore:
         ``blocked`` just because the last one was, so a stale status is reset
         rather than carried. If ``agent_id`` is omitted, a fresh random one is
         generated and a new entry is added.
+
+        ``agy`` is the row's Antigravity wake state, set only by ``spanreed agy``.
+        An upsert that passes it replaces it. One that does not keeps it while
+        the pid is unchanged (the session's own MCP ``register_agent`` call must
+        not turn a not-live agy row into an ordinary live one), and clears it
+        when the pid changes, which is another process taking the row over.
         """
         if agent_id is not None:
             validate_agent_id(agent_id, qualified_ok=False)
@@ -374,6 +385,7 @@ class StateStore:
             pid=pid,
             pid_start=pid_start_time(pid),
             last_seen=datetime.now(UTC),
+            agy=agy,
         )
         if refuse_live_holder and (record := self.sleeper_for(new_entry.agent_id)):
             # A sleeper holds its id while asleep, with no process to be live.
@@ -391,6 +403,10 @@ class StateStore:
                     # Refresh session-state fields; preserve name/working_dir/
                     # focus (agent customizations). Reset status — a stale
                     # status from a prior session would mislead the fleet view.
+                    if agy is not None:
+                        existing.agy = agy
+                    elif existing.pid != new_entry.pid:
+                        existing.agy = None
                     existing.pid = new_entry.pid
                     existing.pid_start = new_entry.pid_start
                     existing.last_seen = new_entry.last_seen
@@ -467,9 +483,15 @@ class StateStore:
         its record. A sleeper whose row is missing (an older binary pruned it)
         gets a row built from the record, so it stays addressable. That row is
         not written back; the registry on disk is left as it was.
+
+        An Antigravity session's row gets ``waker_dead`` overlaid when its waker
+        is gone or its session record is missing (:func:`overlay_wake`), so
+        nothing that reads the registry, a ``conjoin`` peer included, sees a
+        wake nobody can deliver.
         """
         with self._registry_lock():
             agents = self._read_registry_unlocked()
+        agents = [overlay_wake(a, self.agy) if a.agy is not None else a for a in agents]
         records = {r.agent_id: r for r in self.sleepers.records()}
         agents = [
             self._sleeper_row(records[a.agent_id], a) if a.agent_id in records else a
@@ -573,6 +595,7 @@ class StateStore:
                 focus=a.focus,
                 status=a.status,
                 sleeper=a.sleeper,
+                agy=a.agy,
             )
             for a in remote_agents
         ]
@@ -998,6 +1021,16 @@ class StateStore:
                     f"when the reconnect succeeds. Treat it as QUEUED, not delivered, and "
                     f"do not wait on a reply."
                 )
+            if entry is not None and entry.agy is not None and not entry.agy.live:
+                return False, (
+                    f"QUEUED, NOT WOKEN: {agent_id!r} is an Antigravity session on host "
+                    f"{host!r} whose wake was {entry.agy.wake.upper()} in the registry "
+                    f"snapshot {host} sent {format_age(link.last_registry_at)}"
+                    + (f" ({entry.agy.note})" if entry.agy.note else "")
+                    + f". The message is queued for the bridge to {host!r} (conjoin pid "
+                    f"{link.bridge_pid}) and will be shown at that session's next turn; "
+                    f"nothing will wake it for this message. Do not wait on a reply."
+                )
             # "Was live in the snapshot" is only true when a row says so: with
             # no row, a fresh snapshot dropped the agent, or this bridge has not
             # synced yet (#120 review).
@@ -1026,10 +1059,37 @@ class StateStore:
                 f"delivered, and do not block waiting for a reply. Call list_agents for "
                 f"the agents that are actually running."
             )
+        if entry.agy is not None:
+            return self._agy_verdict(entry, entry.agy)
         return True, (
             f"Delivered to {agent_id} ({entry.name}), whose session is running "
             f"(pid {entry.pid}) and whose inbox monitor is tailing "
             f"inboxes/{agent_id}.jsonl."
+        )
+
+    @staticmethod
+    def _agy_verdict(entry: Agent, agy: AgyRow) -> tuple[bool, str]:
+        """:meth:`delivery_verdict` for a running local Antigravity session (#140).
+
+        Live only while its wake is ``on`` or ``on_untested``; any other value,
+        known or not, is not live (``docs/protocol.md``, ``registry.json``).
+        """
+        who = f"{entry.agent_id} ({entry.name}), an Antigravity session (agy pid {entry.pid}),"
+        inbox = f"inboxes/{entry.agent_id}.jsonl"
+        note = f" ({agy.note})" if agy.note else ""
+        if agy.live:
+            untested = (
+                " on an agy version spanreed has not tested" if agy.wake == "on_untested" else ""
+            )
+            return True, (
+                f"Delivered to {who} whose waker rings it{untested} when mail arrives while "
+                f"it is idle, and whose hook announces the message at its next model call"
+                f"{note}."
+            )
+        return False, (
+            f"QUEUED, NOT WOKEN: {who} is running but its wake is {agy.wake.upper()}{note}. "
+            f"The message was appended to {inbox} and will be shown at the session's next "
+            f"turn; nothing will wake it for this message. Do not wait on a reply."
         )
 
     @staticmethod

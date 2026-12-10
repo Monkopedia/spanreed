@@ -469,7 +469,12 @@ Resolved since:
 
 ## Antigravity sessions
 
-**Designed, not built** ([#140](https://github.com/Monkopedia/spanreed/issues/140)). An
+**Being built, in stages** ([#140](https://github.com/Monkopedia/spanreed/issues/140)). **Built:**
+the launcher up to the `exec` except the waker, the session record and token, the identity rule
+(`SPANREED_AGY_SESSION`), the registry row's `agy` field with the `waker_dead` overlay, peers'
+copies of it, `delivery_verdict`, and stale-record cleanup. **Not built yet:** the plugin and its
+hooks, and the waker with its probe and `--doctor`. Until the waker exists, every session's row
+reads `waker_dead` ("no waker recorded"), so senders are told it will not be woken. An
 **Antigravity session** is an interactive Antigravity CLI (`agy`) session with a person sitting in
 it, on the bus the way a Claude session is: registered, using the bus's MCP tools, and **woken when
 mail arrives while it is idle**. Claude gets that last property from the inbox Monitor, and `agy`
@@ -593,7 +598,7 @@ not put on the bus (see "The plugin").
   kept out of the session record so that the record can be printed (`--doctor`, `list --json`)
   without leaking it.
 - **Never logged**, in any form, as for a Codex worker's credentials.
-- **Deleted by the waker when `agy` exits**, with the record and its lock. A token left by a crash is removed by the next
+- **Deleted by the waker when `agy` exits**, with the record, its lock and `.fast`. A token left by a crash is removed by the next
   `spanreed agy` or `spanreed list`, which find its record stale by pid and start time. A stale
   token opens nothing: the server that accepted it is gone.
 - **`agy` keeps it to itself** (measured): it was not in a hook's environment, nor in the
@@ -865,13 +870,20 @@ change to any rule below must keep all three.
      - **In-process reads and writes** (`/proc` files, the `sysctl` call, the inbox, the record,
        the token file, the registry row): local files and kernel calls with no timeout of their
        own. They share a 2 s budget per cycle, enforced by the watchdog below.
-     - **Per cycle, in total: 12 s** (1 s lock, 2 × 3 s HTTP, 3 s subprocess, 2 s in-process),
-       then the 2 s sleep, so a cycle starts at least every 14 s.
+     - **Per cycle, in total: 12 s** (1 s lock, 2 × 3 s HTTP, 3 s subprocess, 2 s in-process).
+       The 2 s in-process budget has no timer of its own: only the watchdog below enforces it,
+       and that trips at 15 s. So a cycle can run to about 15 s, then the 2 s sleep, and a cycle
+       starts at least every 17 s or so.
      - **The watchdog.** A thread in the waker checks every second how long the current cycle
        has run. Past 15 s, which only a hung in-process read can cause, it ends the waker
        process at once (`os._exit`), with no I/O first, since the I/O may be what hangs. Readers
        then overlay `waker_dead`, which is not live, and the note says "restart with `spanreed
-       agy`". So no hang, of any kind, can leave wake `on` for more than 15 s.
+       agy`". So no hang can leave wake `on` for more than about 15 s, except one the kernel
+       will not interrupt: `os._exit` cannot end a process while one of its threads is in
+       uninterruptible sleep, such as an inbox read on a dead NFS home. The waker's pid then
+       stays alive, and the overlay goes on reading the row as it was. This residual is
+       shared with the whole pid-based liveness model ("Liveness / staleness" in protocol.md),
+       so it is stated, not fixed (item 6 of "Not verified yet").
      A dead waker reads `waker_dead`.
    - **Status readable and idle:** it rings unless the backoff forbids, and every ring counts.
      The count goes back to 0 only when a hook commits, or when nothing at all is past the marker
@@ -933,7 +945,9 @@ error). So the hooks keep two values:
 1. Set a deadline of 3 s from the **process's** start time (`hook_start` in "Linux and macOS";
    the shim `exec`s Python, so this is when the shim started). The `hooks.json` timeout is 5 s.
    Also arm a **hard limit** at 4.5 s from the process's start (`setitimer`). When it fires, the
-   hook exits at once: it prints `{}` first only if it has printed nothing yet. Every later step
+   hook exits at once with `os._exit`, never by raising, so no `finally` block or context
+   manager can run a rename or other I/O after the limit: it writes `{}` first, with one
+   `os.write`, only if it has printed nothing yet. Every later step
    is bounded by it, including the in-process reads and writes, which have no timeout of their
    own. A record write it interrupts is never renamed into place, so the record stays as it
    was.
@@ -1084,7 +1098,7 @@ untested version never reads as tested. Each cycle, wake is the first of these t
 7. Otherwise, the live value. **The live value needs every read of the cycle to have
    answered.** No check that fails is allowed to hold back a ring while wake stays live; the
    one tolerance is a record-lock miss: 2 skipped cycles, then step 5 applies in the third.
-   Worst case, with every bound in invariant 2 used, that is 2 × 14 s = 28 s.
+   Worst case, with every bound in invariant 2 used, that is 2 × 17 s, about 34 s.
 
 The record's `status` field is not written while wake is `blind`. **Only a `blind` caused by the
 status alone rings** (without the idle check, below). For every other cause, the waker does not
@@ -1390,7 +1404,10 @@ In the order to test them when this is built. The first is what the delivery des
    The test: a hook that logs the lock table for `agy`'s pid alongside its `conversationId`, run
    on a fresh launch and while a subagent works.
 6. What `agy` does with hook output written after the hook's timeout, and whether the hard
-   limit (4.5 s, `setitimer`) ends a hook blocked in a record write. The design relies on the
+   limit (4.5 s, `setitimer`) ends a hook blocked in a record write. Neither the hard limit nor
+   the waker's watchdog can end a process blocked in a kernel call that does not take signals
+   (uninterruptible sleep, as on a dead NFS home); that case is a known gap, shared with the
+   pid-based liveness model, and is not tested. The design relies on the
    hook always ending before `agy`'s 5 s timeout. The test: a hook that sleeps past 5 s after
    printing, then a check of whether the notice reached the call; and a hook whose record write
    is made to block (a FIFO in place of the temporary file), checking that it exits at 4.5 s.
