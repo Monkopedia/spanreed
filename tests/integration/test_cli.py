@@ -1459,6 +1459,77 @@ class TestSleeperTrust:
         assert "--trust:" in capsys.readouterr().err
         assert StateStore().sleepers.read("nap") is None
 
+    @pytest.fixture
+    def home(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """A scratch HOME, so nothing here can reach the developer's own."""
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+
+    def _trusted(self, claude_state: Path, folder: Path) -> bool:
+        projects = json.loads(claude_state.read_text())["projects"]
+        return projects.get(str(folder.resolve()), {}).get("hasTrustDialogAccepted") is True
+
+    def test_a_duplicate_name_is_refused_before_anything_is_trusted(
+        self,
+        cli_env: Path,
+        tools: None,
+        home: None,
+        claude_state: Path,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """#148: the refusal came after the grant, so a refused create trusted the folder."""
+        first, second = tmp_path / "d1", tmp_path / "d2"
+        first.mkdir()
+        second.mkdir()
+        assert self._create(first) == 0
+        capsys.readouterr()
+        assert self._create(second, "--trust") == 1
+        assert "a sleeper named 'nap' already exists" in capsys.readouterr().err
+        assert not self._trusted(claude_state, second)
+        assert StateStore().sleepers.read("nap").cwd == str(first.resolve())  # type: ignore[union-attr]
+
+    def test_a_name_held_by_a_running_agent_is_refused_before_anything_is_trusted(
+        self,
+        cli_env: Path,
+        tools: None,
+        home: None,
+        claude_state: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        StateStore().register_agent(
+            name="nap", working_dir="/tmp", pid=os.getpid(), agent_id="agent-nap"
+        )
+        assert self._create(cli_env, "--trust") == 1
+        assert "held by a running agent" in capsys.readouterr().err
+        assert not self._trusted(claude_state, cli_env)
+        assert StateStore().sleepers.read("nap") is None
+
+    def test_a_holder_that_registers_during_the_create_is_refused_before_anything_is_trusted(
+        self,
+        cli_env: Path,
+        tools: None,
+        home: None,
+        claude_state: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The holder registers after the first check: only the one under the registry lock sees it."""
+        store = StateStore()
+        store.register_agent(
+            name="other", working_dir="/tmp", pid=os.getpid(), agent_id="agent-nap"
+        )
+
+        def nobody(_self: StateStore, **_kw: object) -> list[Agent]:
+            return []
+
+        monkeypatch.setattr(StateStore, "list_agents", nobody)
+        assert self._create(cli_env, "--trust") == 1
+        assert "was taken by agent-nap" in capsys.readouterr().err
+        assert not self._trusted(claude_state, cli_env)
+        assert store.sleepers.read("nap") is None
+
 
 class _Terminal:
     """A stdin that says it is a terminal, with a line already typed."""

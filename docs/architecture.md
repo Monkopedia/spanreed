@@ -1901,7 +1901,7 @@ rather than reading the field. An adopted record keeps its old id under a readab
   different names for one id take different locks and could both pass a check made
   under it. So the check is **repeated under the registry lock**, which every create
   takes, beside a plain create's existing re-check for a live holder: if another record
-  now holds the id, `create` deletes its own record and refuses. The same re-check
+  now holds the id, `create` refuses before writing its own. The same re-check
   covers the session id: two records holding one session id would mean two
   `claude --resume` of one conversation, answering for two bus ids. At worst both
   creates refuse, which is safe.
@@ -2030,7 +2030,7 @@ by the wake their own send triggers once the record exists.
   commit nothing launches Claude except the wake path, which runs A9's session-file and
   open-transcript checks before every launch. A session that registers the id between
   step 1's checks and the row write is caught by a plain create's own re-check under the
-  registry lock: the row is live, so the record is deleted and `create` refuses. **This
+  registry lock: the row is live, so `create` refuses before writing the record. **This
   holds when only one session used the id and its registry row was written by
   `session-start`, or when Claude Code drops its session file and its `tail` only after
   its last transcript write and just before its process ends.** `session-start` writes
@@ -2298,8 +2298,10 @@ asked "Could we have a flag that approves?", then "Sure" to this design):
 - **`create --trust`** marks the folder trusted the way accepting the dialog
   does: it sets `projects.<cwd>.hasTrustDialogAccepted` in Claude Code's state
   file (`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`) and reads it back.
-  It runs before the record is written, so a failure creates nothing. Claude Code
-  has no flag of its own for this; its dialog is skipped only in `-p` mode.
+  It runs after every check that can refuse the create (a duplicate name, a name
+  a running agent holds) and before the record is written, so a refused create
+  trusts nothing and a failed grant creates nothing (#148). Claude Code has no
+  flag of its own for this; its dialog is skipped only in `-p` mode.
 - **The home folder and anything above it are refused.** Trust is inherited, so
   a grant there would cover nearly everything, and Claude Code itself never saves
   home-folder trust (review of PR #93). Use a project folder.
