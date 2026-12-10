@@ -598,6 +598,31 @@ class CodexClient:
             return {}
         return cast("dict[str, Any]", params)
 
+    def _error_of(self, method: str, error: Any) -> CodexError:
+        """The :class:`CodexError` for a response's ``error`` member, whatever its shape.
+
+        JSON-RPC requires an object with an integer ``code``. Anything else —
+        a bare string, a ``null`` or string ``code``, a missing one — used to
+        escape as ``AttributeError``/``TypeError``/``ValueError``, which no
+        caller catches: the worker died, the sender got nothing, and a restart
+        replayed the same message into the same crash (issue #137). It is
+        reported as a protocol fault and still raised as a ``CodexError``, so
+        it fails the one call and nothing else. The code is ``0``, the value a
+        code-less error has always had, so no caller's branch on a real code
+        (``-32600`` from ``thread/resume``) can match it.
+        """
+        err = cast("dict[str, Any]", error) if isinstance(error, dict) else {}
+        code: Any = err.get("code")
+        if isinstance(code, int) and not isinstance(code, bool):
+            return CodexError(method, code, str(err.get("message", "")), err.get("data"))
+        raw = json.dumps(error)
+        detail = (
+            f"the response to {method} carried a malformed JSON-RPC error (not an object "
+            f"with an integer `code`); it fails that call only. First 200 bytes: {raw[:200]!r}"
+        )
+        self._protocol_fault(detail)
+        return CodexError(method, 0, f"malformed JSON-RPC error: {raw[:200]}", error)
+
     def _report_stray_response(self, msg: dict[str, Any], context: str) -> None:
         """A response we are not waiting for. Discarded — but never quietly.
 
@@ -732,12 +757,7 @@ class CodexClient:
             if msg.get("id") == mid and "method" not in msg:
                 error = msg.get("error")
                 if error is not None:
-                    raise CodexError(
-                        method,
-                        int(error.get("code", 0)),
-                        str(error.get("message", "")),
-                        error.get("data"),
-                    )
+                    raise self._error_of(method, error)
                 return msg.get("result")
             self._dispatch(msg, on_notify)
 

@@ -584,6 +584,33 @@ class TestMethods:
         assert excinfo.value.code == -32600
         assert "no rollout found" in excinfo.value.message
 
+    @pytest.mark.parametrize(
+        "error",
+        ["turn refused", {"code": None, "message": "x"}, {"code": "E42"}, {"message": "no code"}],
+    )
+    def test_a_malformed_error_is_a_codex_error_and_a_protocol_fault(
+        self, connected: Callable[..., tuple[StubServer, CodexClient]], error: Any
+    ) -> None:
+        """Issue #137: these escaped as AttributeError/TypeError/ValueError,
+        which nothing catches, so one bad response killed the worker. They must
+        fail the one call as a `CodexError`, and say so in the fault log."""
+
+        def handler(stub: StubServer, msg: dict[str, Any]) -> None:
+            if msg.get("method") == "initialize":
+                _default_handler(stub, msg)
+                return
+            stub.reply(msg["id"], error=error)
+
+        faults: list[str] = []
+        _stub, client = connected(handler)
+        client.on_protocol_error = faults.append
+        with pytest.raises(CodexError) as excinfo:
+            client.thread_resume("t-7")
+        assert excinfo.value.code == 0
+        assert "malformed JSON-RPC error" in excinfo.value.message
+        (fault,) = faults
+        assert "the response to thread/resume carried a malformed JSON-RPC error" in fault
+
     def test_turn_start_shape_and_per_turn_effort(
         self, connected: Callable[..., tuple[StubServer, CodexClient]]
     ) -> None:
