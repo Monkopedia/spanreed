@@ -217,9 +217,11 @@ answer, A2, A14 and A15 are moot.
   the bus with a message saying why.
 - **A9. A hand-run `claude --resume` of a sleeper's conversation** (resolved: owner,
   2026-12-10, PR #129 comment). As recommended: check before each wake and at adoption, and
-  refuse. Before each wake: a live pid's `sessions/<pid>.json` names the session id. At
-  adoption also: a process tails the id's inbox, or (cwd-derived id) a live session has that
-  cwd. Best-effort, never the only guard.
+  refuse. Before each wake: a live pid's `sessions/<pid>.json` names the session id, or a live
+  process holds the transcript open (added after review 6285126121, as one more best-effort
+  check of this kind). At adoption also: a process tails the id's inbox, or (cwd-derived id) a
+  live session has that cwd. Best-effort, never the only guard. Whether these together rule out
+  a double run depends on Claude Code's exit order, which is not verified (architecture.md).
 - **A10. The adopted agent loses its shell environment**, `SSH_AUTH_SOCK` included (resolved:
   owner, 2026-12-10, PR #129 comment). Accept for the pilots. Check first whether hauler,
   sdbus-kotlin and lsp-kotlin push over ssh.

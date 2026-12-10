@@ -1781,7 +1781,9 @@ This is a plain `create` with two more flags (A3).
   `cwd` must also match `--cwd`: the `cwd` of the transcript's first record of known
   shape must equal the resolved `--cwd`. That is the directory the conversation was
   started in, which is where Claude Code files it, and the runner launches in `--cwd`.
-  No other sleeper record may hold the same session id.
+  No other sleeper record may hold the same session id. Like the id, this is checked
+  again under the registry lock ("Name and id come apart"), because two creates under
+  different names take different sleeper locks.
 - **`--agent-id ID`** keeps that bus id. It must pass `validate_agent_id(...,
   qualified_ok=False)`, so it is local and legal. No sleeper record may already hold it;
   that is checked on the record's `agent_id` field, not on its name (see "Name and id
@@ -1835,8 +1837,10 @@ rather than reading the field. An adopted record keeps its old id under a readab
   different names for one id take different locks and could both pass a check made
   under it. So the check is **repeated under the registry lock**, which every create
   takes, beside a plain create's existing re-check for a live holder: if another record
-  now holds the id, `create` deletes its own record and refuses. At worst both creates
-  refuse, which is safe.
+  now holds the id, `create` deletes its own record and refuses. The same re-check
+  covers the session id: two records holding one session id would mean two
+  `claude --resume` of one conversation, answering for two bus ids. At worst both
+  creates refuse, which is safe.
 - **The woken session must speak as the record's id.** The runner sets
   `SPANREED_AGENT_NAME=<name>`, and the identity rules then mint `agent-<name>`. For an
   adopted record that would be `agent-hauler`, a different agent with an empty inbox.
@@ -1887,19 +1891,23 @@ and has nothing to undo, so it needs no freeze, abort path or recovery.
      hand-run `claude --resume`.
    - **(c) For an id derived from a cwd, a live `sessions/<pid>.json` has that cwd**: a
      session there mints the same id.
+   - **(d) A live process holds the conversation's transcript file open** (found
+     through `/proc/<pid>/fd`).
 
    The row holds only the latest pid, and two sessions in one cwd share an id
-   (protocol.md), so the row alone cannot show a second session; (a) to (c) are there for
-   that. (b) and (c) are best-effort, because the file is internal. Then come the checks
+   (protocol.md), so the row alone cannot show a second session; (a) to (d) are there for
+   that. All but (a) are best-effort: (b) and (c) because the file is internal, and (d)
+   because a live `claude` was seen holding no transcript open between writes
+   (findings.md), so (d) sees a session only while it is writing. Then come the checks
    of "The command" and of a plain create. Then `create` records the **inbox snapshot**
    `S`: the inbox's current length, as the `InboxPosition` that `read_through` already
    uses. Only lines at or before `S` can ever be treated as history ("Where
    `read_through` starts").
 2. **Commit, still under the lock.** Compute `read_through` against the transcript and
    `S`. The session has exited, so the transcript is complete. (That a session sharing
-   the id cannot still be mid-exit, past checks (a) to (c) but still writing its
-   transcript, rests on Claude Code's exit order, which is not verified; see "Not
-   verified yet (adoption)".) Write the record `asleep`
+   the id cannot still be mid-exit, past checks (a) to (d) but still alive, rests on
+   Claude Code's exit order, which is not verified; see "Not verified yet
+   (adoption)".) Write the record `asleep`
    at generation 0, with `adopted`. Then, as a plain create does, replace the id's row
    with the sleeper row under the registry lock ("The registry row, and what stays put").
    Release the lock.
@@ -1950,12 +1958,19 @@ arrive while `create` runs are after `S`, so they are replayed too, by the same 
 by the wake their own send triggers once the record exists.
 
 **What is guaranteed.**
-- *No double run.* `create` refuses while the row is live, while any process tails the
-  inbox, and while a live session file names the conversation or (for a cwd-derived id)
-  its cwd. After the commit nothing launches Claude except the wake path, which runs
-  A9's session-file check before every launch. A session that registers the id between
+- *No double run, on a condition.* `create` refuses while the row is live, while any
+  process tails the inbox, while a live session file names the conversation or (for a
+  cwd-derived id) its cwd, and while a live process holds the transcript open. After the
+  commit nothing launches Claude except the wake path, which runs A9's session-file and
+  open-transcript checks before every launch. A session that registers the id between
   step 1's checks and the row write is caught by a plain create's own re-check under the
-  registry lock: the row is live, so the record is deleted and `create` refuses.
+  registry lock: the row is live, so the record is deleted and `create` refuses. **This
+  holds when only one session used the id, or when Claude Code drops its session file
+  and its `tail` only after its last transcript write and just before its process ends.**
+  That exit order is not verified. If a second session sharing the id is still alive
+  after dropping both, and is not writing its transcript at that moment, every check
+  passes, and step 3's wake can launch `claude --resume` while the old process is still
+  alive (see "Not verified yet (adoption)").
 - *No message goes unseen.* Every inbox line after the high-water mark that the
   transcript does not show as delivered is replayed. A line at or before the high-water
   mark that the session missed while it was awake is history (A5), and `create` lists it.
@@ -2045,9 +2060,11 @@ are hard to reach when the sleeper's id is `agent-<name>`:
   sleeps, gives two Claude processes on one conversation once mail wakes the sleeper.
   Owners are used to resuming these agents by hand. So (A9), before every launch, the
   wake also refuses when any live pid's `~/.claude/sessions/<pid>.json` names the
-  record's session id, with a matching `procStart`. This applies to every sleeper, works
-  on a best-effort basis (the file is internal), and is never the only guard. Adoption
-  runs the same check at step 1 of "The handover", along with the inbox-listener check,
+  record's session id, with a matching `procStart`, or when any live process holds the
+  conversation's transcript file open. This applies to every sleeper, works on a
+  best-effort basis (the file is internal, and a transcript is held open only while it
+  is written), and is never the only guard. Adoption runs the same checks at step 1 of
+  "The handover", along with the inbox-listener check,
   so a second session that is **already running** when the agent is adopted is refused
   there; A8 covers only sessions that start later.
 
@@ -2113,8 +2130,14 @@ Nothing here has been built or run. To measure in the implementation PR:
   its Monitors and writes its transcript's last records, relative to the process
   ending. The row check sees an exiting pid as alive, but the row holds only the latest
   pid. A second session sharing the id (two sessions in one cwd) that has already
-  dropped its `tail` and its session file while still writing its transcript would pass
-  checks (a) to (c), and step 2 would read a transcript that is not yet complete.
+  dropped its `tail` and its session file, but whose process is still alive, would pass
+  checks (a) to (c), and (d) too unless it is writing at that moment. **The real
+  consequence is a double run:** step 3 wakes the sleeper at once, A9's checks before
+  that launch pass for the same reasons, and `claude --resume` starts while the old
+  process is still alive. The minor consequence is that step 2 reads a transcript that
+  is not yet complete, which only lowers the high-water mark (duplicate replays, no
+  loss). If the measurement shows that order, closing the gap is a design question for
+  the owner.
 - **Whether Claude Code ends its Monitors' `tail` when it exits.** If a `tail` outlives
   its session, check (a) refuses every adoption of that id until it is killed (safe,
   but in the way).

@@ -671,5 +671,9 @@ observations.
   exit, and a crash may leave one behind. This is why `sleeper create --adopt` was dropped for
   v1: once the agent is stopped, the file it would have read is gone.
 
+- **A live `claude` does not keep its transcript open** (2026-12-10). None of the 20 running
+  `claude` processes on kaladin had a `.jsonl` file among its `/proc/<pid>/fd`, so a transcript
+  appears to be opened only while it is written. Seen at one moment, not traced over a write.
+
 Not checked: whether a session file's `sessionId` changes after `/clear`, and whether its
 `cwd` follows the session or stays where it started.
