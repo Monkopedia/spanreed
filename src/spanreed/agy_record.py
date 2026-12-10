@@ -193,7 +193,19 @@ class AgyDir:
                 continue
             self.delete_session(pid)
             removed.append(pid)
-        return removed
+        # A token with no record (a launch that failed between the two writes):
+        # with no start time to compare, only "no such process" is definite.
+        if self.path.is_dir():
+            for token in self.path.glob("*.token"):
+                if not token.stem.isdecimal():
+                    continue
+                pid = int(token.stem)
+                if self.record_path(pid).exists():
+                    continue
+                if agy_platform.liveness(pid, None) == "dead":
+                    self.delete_session(pid)
+                    removed.append(pid)
+        return sorted(removed)
 
 
 def record_is_stale(record: AgyRecord) -> bool:

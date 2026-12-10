@@ -123,6 +123,18 @@ def test_prune_deletes_only_definitely_exited_sessions(tmp_path: Path) -> None:
     assert d.read(unknown_start.pid) is not None, "a liveness that cannot answer never deletes"
 
 
+@linux_only
+def test_prune_deletes_an_orphaned_token_only_for_a_gone_pid(tmp_path: Path) -> None:
+    d = AgyDir(tmp_path / "agy")
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    d.write_token(child.pid, "t")
+    d.write_token(os.getpid(), "t")
+    assert d.prune_stale() == [child.pid]
+    assert not d.token_path(child.pid).exists()
+    assert d.token_path(os.getpid()).exists()
+
+
 class TestOverlay:
     def test_missing_record_is_waker_dead(self, tmp_path: Path) -> None:
         out = overlay_wake(row(os.getpid()), AgyDir(tmp_path / "agy"))

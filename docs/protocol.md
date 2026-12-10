@@ -137,7 +137,9 @@ including one it does not know, as not live, so a state added later fails safe; 
 recycled, a zombie, or unreadable (architecture.md, "Linux and macOS") while the row's `agy` pid lives,
 and also, with the note "session record missing", when a local row's `agy` field is set but its
 `agy/<pid>.json` is missing or unparseable. Mirrored `<id>@<host>` rows are not overlaid this
-way: their synced `agy.wake` decides. Since the
+way: their synced `agy.wake` decides. A `register_agent` upsert that does not pass `agy` keeps
+the field while the row's pid is unchanged (the session's own MCP `register_agent` call, say), and
+clears it only when the pid changes, which is another process taking the row over. Since the
 bridge pushes its registry snapshot from `list_agents`, the overlaid value is what peers mirror.
 `StateStore.delivery_verdict`, behind both the CLI `send` and the MCP `send_message`, returns
 live for such a row only when `wake` is `on` or `on_untested`. Otherwise `send` exits 3, and

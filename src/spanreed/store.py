@@ -371,8 +371,10 @@ class StateStore:
         generated and a new entry is added.
 
         ``agy`` is the row's Antigravity wake state, set only by ``spanreed agy``.
-        It describes whoever owns the row now, so every upsert replaces it: a
-        Claude session taking over an id an ``agy`` session once held clears it.
+        An upsert that passes it replaces it. One that does not keeps it while
+        the pid is unchanged (the session's own MCP ``register_agent`` call must
+        not turn a not-live agy row into an ordinary live one), and clears it
+        when the pid changes, which is another process taking the row over.
         """
         if agent_id is not None:
             validate_agent_id(agent_id, qualified_ok=False)
@@ -401,11 +403,14 @@ class StateStore:
                     # Refresh session-state fields; preserve name/working_dir/
                     # focus (agent customizations). Reset status — a stale
                     # status from a prior session would mislead the fleet view.
+                    if agy is not None:
+                        existing.agy = agy
+                    elif existing.pid != new_entry.pid:
+                        existing.agy = None
                     existing.pid = new_entry.pid
                     existing.pid_start = new_entry.pid_start
                     existing.last_seen = new_entry.last_seen
                     existing.status = None
-                    existing.agy = agy
                     agents[i] = existing
                     self._write_registry_unlocked(agents)
                     return existing

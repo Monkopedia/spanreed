@@ -176,6 +176,18 @@ def test_race_inside_the_registry_lock_cleans_up(
     assert not store.agy.token_path(os.getpid()).exists()
 
 
+def test_a_failed_record_write_leaves_no_token(
+    store: StateStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(_record: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store.agy, "write", fail)
+    with pytest.raises(OSError):
+        _prepare(store, tmp_path)
+    assert not store.agy.token_path(os.getpid()).exists()
+
+
 def test_bad_name_is_refused(store: StateStore, tmp_path: Path) -> None:
     with pytest.raises(LaunchRefused, match="--name"):
         _prepare(store, tmp_path, name="has space")
@@ -240,6 +252,23 @@ class TestIdentity:
         self._session(state_root, monkeypatch, os.getpid())
         assert derive_agent_identity() == ("agent-inherited", "inherited")
 
+    def test_a_recycled_start_time_is_ignored(
+        self, state_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from spanreed import agy_platform
+        from tests.unit.test_agy_record import make_record
+
+        monkeypatch.setenv("SPANREED_STATE_ROOT", str(state_root))
+        parent = os.getppid()
+        start = agy_platform.start_time(parent)
+        assert start is not None
+        store = StateStore(state_root)
+        with store.agy.lock(parent, timeout=1):
+            store.agy.write(make_record(parent, agent_id="agent-agy-w", pid_start=start + 1))
+        monkeypatch.setenv("SPANREED_AGY_SESSION", str(parent))
+        monkeypatch.setenv("SPANREED_AGENT_NAME", "inherited")
+        assert derive_agent_identity() == ("agent-inherited", "inherited")
+
     def test_no_record_is_ignored(self, state_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("SPANREED_STATE_ROOT", str(state_root))
         monkeypatch.setenv("SPANREED_AGY_SESSION", str(os.getppid()))
@@ -294,8 +323,24 @@ class TestVerdict:
         live, text = store.delivery_verdict("agent-agy-w")
         assert not live and "WAKER_DEAD" in text
 
-    def test_a_claude_upsert_clears_the_agy_field(self, store: StateStore) -> None:
-        store.register_agent("agy-w", "/w", os.getpid(), "agent-agy-w", agy=AgyRow(wake="on"))
+    def test_same_pid_reregister_without_agy_keeps_the_field(
+        self, store: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The session's own MCP register_agent must not make it read as a live Claude."""
+        from spanreed import mcp_server
+
+        monkeypatch.setenv("SPANREED_STATE_ROOT", str(store.root))
+        store.register_agent("agy-w", "/w", os.getpid(), "agent-agy-w", agy=AgyRow(wake="starting"))
+        mcp_server.register_agent(
+            name="agy-w", working_dir="/w", pid=os.getpid(), agent_id="agent-agy-w"
+        )
+        (r,) = store.list_agents()
+        assert r.agy is not None
+        live, text = store.delivery_verdict("agent-agy-w")
+        assert not live and "NOT WOKEN" in text
+
+    def test_a_takeover_by_another_pid_clears_the_field(self, store: StateStore) -> None:
+        store.register_agent("agy-w", "/w", os.getppid(), "agent-agy-w", agy=AgyRow(wake="on"))
         store.register_agent("agy-w", "/w", os.getpid(), "agent-agy-w")
         (r,) = store.list_agents()
         assert r.agy is None

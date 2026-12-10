@@ -174,9 +174,14 @@ def prepare(
         # read is past the marker (architecture.md, step 5).
         announced_through=last_msg_id(store.inbox_path(agent_id)),
     )
-    store.agy.write_token(pid, token)
-    with store.agy.lock(pid, timeout=5.0):
-        store.agy.write(record)
+    try:
+        store.agy.write_token(pid, token)
+        with store.agy.lock(pid, timeout=5.0):
+            store.agy.write(record)
+    except Exception:
+        # Never leave a token behind without the record that would let it be pruned.
+        store.agy.delete_session(pid)
+        raise
     try:
         store.register_agent(
             name=display,
