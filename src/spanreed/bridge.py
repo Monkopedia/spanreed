@@ -361,6 +361,7 @@ class Bridge:
                     role=self.role,
                     bridge_pid=self._my_pid,
                     bridge_pid_start=self._my_pid_start,
+                    note=self._note,
                 )
                 self._spool = Spool(self.store, host)
                 self._open_link(host)

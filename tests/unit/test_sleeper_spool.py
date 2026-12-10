@@ -184,6 +184,9 @@ class TestWorker:
                 raise OSError("disk full")
             return {"request_id": request_id}
 
+        def fault(self, request_id: str, exc: Exception) -> dict[str, Any]:
+            return {"request_id": request_id, "fault": str(exc)}
+
     def _submit(self, worker: Worker, target: FakeTarget, rid: str, got: list[object]) -> None:
         worker.submit(target, rid, got.append)  # type: ignore[arg-type]
 
@@ -213,7 +216,7 @@ class TestWorker:
         assert worker.close(timeout=0.1) is False
         release.set()
 
-    def test_a_failing_run_does_not_end_the_worker(self) -> None:
+    def test_a_failing_run_is_answered_by_fault_and_does_not_end_the_worker(self) -> None:
         worker = Worker()
         got: list[object] = []
         self._submit(worker, self.FakeTarget(fail=True), "bad", got)
@@ -223,4 +226,4 @@ class TestWorker:
         while len(got) < 2 and time.time() < deadline:
             time.sleep(0.01)
         worker.close()
-        assert got == [None, {"request_id": "good"}]
+        assert got == [{"request_id": "bad", "fault": "disk full"}, {"request_id": "good"}]

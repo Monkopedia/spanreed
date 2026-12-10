@@ -15,6 +15,7 @@ the way that CLI will write it (``docs/protocol.md``, the request file).
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -30,7 +31,7 @@ import pytest
 
 from spanreed import bridge, sleeper_ops
 from spanreed.bridge import Bridge
-from spanreed.sleeper_remote import RequestRecord, Worker
+from spanreed.sleeper_remote import RequestRecord, Target, Worker
 from spanreed.store import StateStore, pid_start_time
 
 FEATURES_HELLO = {"kind": "hello", "host": "adolin", "features": ["sleeper-ops"]}
@@ -428,6 +429,45 @@ class TestOnTheTarget:
             )
             _wait(lambda: len(peer.frames("sleeper-op-result")) == 1)
             assert peer.frames("sleeper-op-result") == [result]
+
+    def test_a_fault_on_the_target_is_answered_failed_and_noted(
+        self, store: StateStore, tools: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 6061991558's probe: ``Target._finish`` raising ENOSPC.
+
+        Before #132's fix the request got no answer, no note and no outcome line,
+        and its resend waited for the life of the process. Now both are answered
+        ``failed`` with the exception text (owner, 2026-12-10).
+        """
+        store.set_sleeper_remote_access(tools)
+        enospc = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        text = f"OSError: [Errno {errno.ENOSPC}] {os.strerror(errno.ENOSPC)}"
+
+        def full_disk(*_a: object, **_k: object) -> None:
+            raise enospc
+
+        monkeypatch.setattr(Target, "_finish", full_disk)
+        sent = op_frame("list")
+        with fake_peer(store) as peer:
+            peer.send(sent)
+            _wait(lambda: len(peer.frames("sleeper-op-result")) == 1)
+            (result,) = peer.frames("sleeper-op-result")
+            assert (result["request_id"], result["outcome"], result["exit"]) == (
+                sent["request_id"],
+                "failed",
+                1,
+            )
+            assert text in result["stderr"]
+            link = store.read_peer_link("adolin")
+            assert link is not None and link.note is not None
+            assert text in link.note and sent["request_id"] in link.note
+            path = store.root / "sleeper-ops" / "in" / "adolin" / f"{sent['request_id']}.json"
+            record = RequestRecord.model_validate_json(path.read_text())
+            assert (record.state, record.result) == ("done", result)
+            assert [line["event"] for line in audit(store)] == ["received", "fault"]
+            peer.send(sent)
+            _wait(lambda: len(peer.frames("sleeper-op-result")) == 2)
+            assert peer.frames("sleeper-op-result")[1] == result
 
     def test_a_stopping_bridge_lets_the_operation_in_flight_finish(
         self, store: StateStore, tools: str, monkeypatch: pytest.MonkeyPatch

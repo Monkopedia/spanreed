@@ -158,6 +158,9 @@ class Target:
     idempotency records, because a request id is only unique on the requester,
     and it is logged so a person can tell links apart. It grants nothing; the
     switch is one per machine.
+
+    ``note`` puts a line on the peer record; :meth:`fault` uses it so a fault
+    here is never silent (#55).
     """
 
     def __init__(
@@ -170,6 +173,7 @@ class Target:
         bridge_pid: int | None = None,
         bridge_pid_start: int | None = None,
         clock: Callable[[], datetime] | None = None,
+        note: Callable[[str], None] | None = None,
     ) -> None:
         self.store = store
         self.self_host = self_host
@@ -180,6 +184,7 @@ class Target:
             bridge_pid_start if bridge_pid is not None else pid_start_time(self.bridge_pid)
         )
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._note: Callable[[str], None] = note or (lambda _text: None)
         self._dir = store.root / "sleeper-ops" / "in" / peer
 
     # --- the reader's half ---
@@ -322,6 +327,9 @@ class Target:
         record returns its stored result; anything else (``running``, or queued
         in another process) returns ``None``, runs nothing and sends nothing: the
         process that holds it answers.
+
+        A fault here (the record or the audit log failing to read or write)
+        raises; the worker hands it to :meth:`fault`, which answers it.
         """
         with self._lock():
             record = self._read(request_id)
@@ -352,6 +360,102 @@ class Target:
         result = self._execute(request_id, op, record.request["args"], access.path_env or "")
         with self._lock():
             self._finish(request_id, record, result, "done")
+        return result
+
+    def fault(self, request_id: str, exc: Exception) -> dict[str, Any]:
+        """Answer a request :meth:`run` raised on: ``failed``, with the exception text.
+
+        The owner's decision of 2026-12-10 (#132). Never ``None``: that means
+        another process holds the request, and this one does, so the request
+        would wait for an answer nothing will write.
+
+        The record says how far it got: ``queued`` was not run, ``running`` was
+        started. It is then finished as ``failed`` if it can be written. A record
+        already ``done`` stored its result before the fault (which was in the
+        audit line), and every resend is answered with that result, so this
+        answer is the same. The fault goes on the peer record either way, and in
+        a ``fault`` audit line if the log can be written. Never raises.
+        """
+        error = f"{type(exc).__name__}: {exc}"
+        check = f"Check `spanreed sleeper list --host {self.self_host}`."
+        op: object = None
+        stored: str | None = None  # what became of the record, for the note
+        store_error: str | None = None
+        result = self._result(
+            request_id,
+            "failed",
+            exit_code=1,
+            stderr=(
+                f"failed: a fault on {self.self_host} while handling this request: {error}. "
+                f"Whether it ran is not known. {check}"
+            ),
+        )
+        try:
+            with self._lock():
+                record = self._read(request_id)
+                if record is None:
+                    raise FileNotFoundError(f"its record {self._path(request_id)} is missing")
+                op = record.request.get("op")
+                if record.state == "done":
+                    assert record.result is not None
+                    result = record.result
+                    stored = "its result was already stored, and that is the answer"
+                else:
+                    how = (
+                        f"It was started, so its effect may be partial. {check}"
+                        if record.state == "running"
+                        else "It was not run."
+                    )
+                    result["stderr"] = (
+                        f"failed: a fault on {self.self_host} while handling this request: "
+                        f"{error}. {how}"
+                    )
+                    self._write(
+                        request_id,
+                        record.model_copy(
+                            update={
+                                "state": "done",
+                                "result": result,
+                                "bridge_pid": self.bridge_pid,
+                                "bridge_pid_start": self.bridge_pid_start,
+                            }
+                        ),
+                    )
+                    stored = "its record was stored as failed"
+        except Exception as write_exc:
+            store_error = f"{type(write_exc).__name__}: {write_exc}"
+        log_error: str | None = None
+        try:
+            self._log(
+                "fault",
+                request_id=request_id,
+                op=op,
+                outcome=result["outcome"],
+                exit=result["exit"],
+                summary=_summary(result),
+                error=error,
+                record="done" if store_error is None else f"not updated: {store_error}",
+            )
+        except Exception as log_exc:
+            log_error = f"{type(log_exc).__name__}: {log_exc}"
+        text = (
+            f"a sleeper request from this peer ({op or 'op unknown'}, request_id "
+            f"{request_id}) hit a fault on this host: {error}. It was answered "
+            f"'{result['outcome']}'"
+        )
+        if store_error is None:
+            text += f"; {stored}."
+        else:
+            text += (
+                f", but its record could NOT be updated ({store_error}), so "
+                f"sleeper-ops/in/{self.peer}/{request_id}.json still says it is in progress "
+                f"in this bridge process. A resend of it will not be answered while this "
+                f"process lives."
+            )
+        if log_error is not None:
+            text += f" The audit line could not be written either ({log_error})."
+        with contextlib.suppress(Exception):
+            self._note(text)
         return result
 
     def _execute(self, request_id: str, op: str, raw_args: object, path_env: str) -> dict[str, Any]:
@@ -593,7 +697,8 @@ def prune_records(store: StateStore, now: datetime | None = None) -> int:
 
 Deliver = Callable[[dict[str, Any] | None], None]
 """Where :class:`Worker` hands a result: the bridge's main thread sends it.
-``None`` means the request was not run here (another process holds it)."""
+``None`` means the request was not run here (another process holds it); a
+fault in this process is never ``None`` but ``failed`` (:meth:`Target.fault`)."""
 
 
 class Worker:
@@ -628,8 +733,8 @@ class Worker:
             target, request_id, deliver = item
             try:
                 result = target.run(request_id)
-            except Exception:  # an IO fault in the record must not end the worker
-                result = None
+            except Exception as exc:  # a fault answers `failed`; it must not end the worker
+                result = target.fault(request_id, exc)
             deliver(result)
 
     def close(self, timeout: float = STOP_WAIT_S) -> bool:

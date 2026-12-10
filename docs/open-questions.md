@@ -190,6 +190,20 @@ Still open:
     a drop and its resend is answered from its record. At exit the process starts nothing more
     and waits for the operation in flight up to `RETIRE_WAIT_S` plus a 30 s margin, a number the
     design leaves open ("plus a margin").
+  - *A fault inside `Target.run`* (resolved by the owner 2026-12-10, #132): it is answered
+    `failed` with the exception text, its record is stored `done` with that answer if it can be
+    written, and the fault goes on the peer record's note. Before, the worker read it as
+    "another process holds it", so the request sat `running` unanswered and unnoted and every
+    resend waited on it. Design in `architecture.md`, "When things break".
+  - *What a resend gets after a fault whose record could not be updated* (open, #132). The
+    first answer is `failed`, but the record still says `queued` or `running` in this live
+    bridge process (or cannot be read at all), so by the design a resend waits for it to turn
+    `done`, which nothing will write while the process lives; once it exits, `running` is
+    answered `interrupted` and `queued` is re-queued (so it could still run after `failed` was
+    sent, if that answer was lost). An unreadable record makes the resend's own lookup fail, and
+    the reader drops it with a note. Either way the requester's CLI reports "outcome unknown"
+    (exit 3). Owner to decide; built: the note on the peer record says a resend will not be
+    answered while the process lives.
   - *Which answers get the registry frame ahead of them.* Every answer to a `create` or `retire`,
     whatever its outcome, including one answered from its record. An extra registry frame is
     harmless; deciding by outcome would add a case.

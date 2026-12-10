@@ -7,12 +7,14 @@ names, in its docstring, the check it exists to catch the removal of.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,7 +23,13 @@ from typing import Any
 import pytest
 
 from spanreed import sleeper_ops
-from spanreed.sleeper_remote import RECORD_RETENTION, RequestRecord, Target, prune_records
+from spanreed.sleeper_remote import (
+    RECORD_RETENTION,
+    RequestRecord,
+    Target,
+    Worker,
+    prune_records,
+)
 from spanreed.store import StateStore
 
 
@@ -690,3 +698,199 @@ class TestAuditLog:
         (record,) = (switched_on.root / "sleeper-ops" / "in" / "kaladin").glob("*.json")
         assert stat.S_IMODE(record.stat().st_mode) == 0o600
         assert stat.S_IMODE(record.parent.stat().st_mode) == 0o700
+
+
+# ------------------------------------------------------------------ a fault on the target
+
+ENOSPC = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+ENOSPC_TEXT = f"OSError: [Errno {errno.ENOSPC}] {os.strerror(errno.ENOSPC)}"
+
+
+def run_or_fault(t: Target, request_id: str) -> dict[str, Any] | None:
+    """What :class:`Worker` does with a queued request."""
+    try:
+        return t.run(request_id)
+    except Exception as exc:
+        return t.fault(request_id, exc)
+
+
+def record_of(store: StateStore, request_id: str) -> RequestRecord:
+    path = store.root / "sleeper-ops" / "in" / "kaladin" / f"{request_id}.json"
+    return RequestRecord.model_validate_json(path.read_text())
+
+
+def raise_enospc(*_a: object, **_k: object) -> None:
+    raise ENOSPC
+
+
+class TestFault:
+    """A fault inside :meth:`Target.run` answers ``failed`` with its text (owner, 2026-12-10, #132).
+
+    Before, the worker turned it into ``None``, "another process holds it", so
+    the request sat ``running`` with no answer, no note and no outcome line, and
+    every resend waited on it for the life of the process.
+    """
+
+    def test_a_fault_storing_the_result_answers_failed_and_stores_that(
+        self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        notes: list[str] = []
+        t = target(switched_on, note=notes.append)
+        sent = frame("list")
+        assert t.receive(sent).action == "run"
+        monkeypatch.setattr(Target, "_finish", raise_enospc)
+
+        result = run_or_fault(t, sent["request_id"])
+
+        assert result is not None
+        assert (result["outcome"], result["exit"]) == ("failed", 1)
+        assert ENOSPC_TEXT in result["stderr"]
+        assert "It was started, so its effect may be partial" in result["stderr"]
+        assert "spanreed sleeper list --host adolin" in result["stderr"]
+        record = record_of(switched_on, sent["request_id"])
+        assert (record.state, record.result) == ("done", result)
+        (note,) = notes
+        assert ENOSPC_TEXT in note and sent["request_id"] in note
+        assert "its record was stored as failed" in note
+        received, fault = audit(switched_on)
+        assert received["event"] == "received"
+        assert fault["event"] == "fault"
+        assert (fault["op"], fault["outcome"], fault["exit"]) == ("list", "failed", 1)
+        assert (fault["error"], fault["record"]) == (ENOSPC_TEXT, "done")
+        # The resend is answered from the record: the same failed, never a wait.
+        receipt = t.receive(sent)
+        assert (receipt.action, receipt.result) == ("reply", result)
+        assert audit(switched_on)[-1]["event"] == "duplicate"
+
+    def test_a_fault_before_it_starts_says_it_was_not_run(
+        self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        t = target(switched_on)
+        sent = frame("list")
+        assert t.receive(sent).action == "run"
+        real_write = Target._write  # pyright: ignore[reportPrivateUsage]
+        calls: list[str] = []
+
+        def fail_first_write(self: Target, request_id: str, record: RequestRecord) -> None:
+            calls.append(record.state)
+            if len(calls) == 1:  # the step to ``running``
+                raise ENOSPC
+            real_write(self, request_id, record)
+
+        monkeypatch.setattr(Target, "_write", fail_first_write)
+        result = run_or_fault(t, sent["request_id"])
+        assert result is not None
+        assert result["outcome"] == "failed"
+        assert result["stderr"].endswith(f"{ENOSPC_TEXT}. It was not run.")
+        assert calls == ["running", "done"]
+        assert record_of(switched_on, sent["request_id"]).result == result
+
+    def test_a_record_that_cannot_be_written_still_answers_and_is_noted(
+        self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        notes: list[str] = []
+        t = target(switched_on, note=notes.append)
+        sent = frame("list")
+        assert t.receive(sent).action == "run"
+        real_write = Target._write  # pyright: ignore[reportPrivateUsage]
+
+        def write_only_running(self: Target, request_id: str, record: RequestRecord) -> None:
+            if record.state != "running":
+                raise ENOSPC
+            real_write(self, request_id, record)
+
+        monkeypatch.setattr(Target, "_finish", raise_enospc)
+        monkeypatch.setattr(Target, "_write", write_only_running)
+
+        result = run_or_fault(t, sent["request_id"])
+
+        assert result is not None
+        assert (result["outcome"], result["exit"]) == ("failed", 1)
+        assert ENOSPC_TEXT in result["stderr"]
+        assert record_of(switched_on, sent["request_id"]).state == "running"
+        (note,) = notes
+        assert ENOSPC_TEXT in note
+        assert "its record could NOT be updated" in note
+        assert "A resend of it will not be answered while this process lives" in note
+        fault = audit(switched_on)[-1]
+        assert fault["event"] == "fault"
+        assert fault["record"] == f"not updated: {ENOSPC_TEXT}"
+        # What a resend gets here is open (open-questions.md, #132): the record
+        # says ``running`` in this live process, so today it waits.
+        assert t.receive(sent).action == "wait"
+
+    def test_a_record_that_cannot_be_read_still_answers_and_is_noted(
+        self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        notes: list[str] = []
+        t = target(switched_on, note=notes.append)
+        sent = frame("list")
+        assert t.receive(sent).action == "run"
+        monkeypatch.setattr(Target, "_read", raise_enospc)
+
+        result = run_or_fault(t, sent["request_id"])
+
+        assert result is not None
+        assert (result["outcome"], result["exit"]) == ("failed", 1)
+        assert ENOSPC_TEXT in result["stderr"]
+        assert "Whether it ran is not known" in result["stderr"]
+        monkeypatch.undo()
+        assert record_of(switched_on, sent["request_id"]).state == "queued"
+        (note,) = notes
+        assert "op unknown" in note and "could NOT be updated" in note
+        fault = audit(switched_on)[-1]
+        assert (fault["event"], fault["op"]) == ("fault", None)
+
+    def test_a_fault_after_the_result_was_stored_answers_the_stored_result(
+        self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The record decides: every resend gets the stored result, so the first answer does too."""
+        notes: list[str] = []
+        t = target(switched_on, note=notes.append)
+        sent = frame("list")
+        assert t.receive(sent).action == "run"
+        real_log = Target._log  # pyright: ignore[reportPrivateUsage]
+
+        def no_done_line(self: Target, event: str, **fields: object) -> None:
+            if event == "done":
+                raise ENOSPC
+            real_log(self, event, **fields)
+
+        monkeypatch.setattr(Target, "_log", no_done_line)
+        result = run_or_fault(t, sent["request_id"])
+        assert result is not None
+        assert result["outcome"] == "ok"
+        assert record_of(switched_on, sent["request_id"]).result == result
+        assert "its result was already stored" in notes[0]
+        assert [line["event"] for line in audit(switched_on)] == ["received", "fault"]
+        assert t.receive(sent).result == result
+
+    def test_an_unwritable_log_is_named_on_the_note(
+        self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        notes: list[str] = []
+        t = target(switched_on, note=notes.append)
+        sent = frame("list")
+        assert t.receive(sent).action == "run"
+        monkeypatch.setattr(Target, "_finish", raise_enospc)
+        monkeypatch.setattr(Target, "_log", raise_enospc)
+        result = run_or_fault(t, sent["request_id"])
+        assert result is not None and result["outcome"] == "failed"
+        assert f"The audit line could not be written either ({ENOSPC_TEXT})" in notes[0]
+
+    def test_the_worker_answers_a_fault_instead_of_none(
+        self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        t = target(switched_on)
+        sent = frame("list")
+        assert t.receive(sent).action == "run"
+        monkeypatch.setattr(Target, "_finish", raise_enospc)
+        worker = Worker()
+        got: list[dict[str, Any] | None] = []
+        worker.submit(t, sent["request_id"], got.append)
+        deadline = time.monotonic() + 10
+        while not got and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert worker.close(timeout=10)
+        (result,) = got
+        assert result is not None and result["outcome"] == "failed"

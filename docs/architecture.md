@@ -1172,7 +1172,8 @@ spanreed sleeper retire --host PEER X [--timeout S]
 - `--host` naming this host is refused ("that is this machine; drop `--host`").
 - **Exit codes:** `0` the operation ran and succeeded; `1` it ran on the target and
   failed, exactly as the same command would locally (a held name, a refused
-  `claude` flag, no such sleeper), or was `interrupted`; `2` nothing was run
+  `claude` flag, no such sleeper), was `interrupted`, or hit a fault on the
+  target (the text names it, and says whether it ran); `2` nothing was run
   (no bridge to `PEER`, a bridge or peer too old, a bad argument caught here or
   answered `invalid` or `expired` there, a timeout before sending); `3` it was sent
   and no answer came in time, so **the outcome is unknown**; `4` the target refused
@@ -1317,7 +1318,9 @@ down under its own operation. Instead:
    "print it", so the remote path cannot drift from the local one, and moving into
    the "run" half every check argparse makes today.
 3. The worker stores the result in the idempotency record, logs `done`, and hands
-   the result to the main thread, which sends it. After a `create` or `retire`, the
+   the result to the main thread, which sends it. A fault while it does any of this
+   (the record or the log failing to read or write, say a full disk) is answered
+   `failed` with the exception text, never left unanswered; see "When things break". After a `create` or `retire`, the
    main thread sends a fresh `registry` frame **before** the result. Frames arrive
    in order on one pipe, so by the time the requester's CLI returns, the new
    sleeper is already mirrored there (or the retired one already gone), and `send
@@ -1480,7 +1483,9 @@ expired-on-arrival request writes one line.
 
 - `event`: `received`, `done`, `refused`, `invalid`, `expired` (not run because its
   `expires_at` had passed, on arrival or while queued), `duplicate` (answered from
-  the idempotency record without running again), `interrupted`.
+  the idempotency record without running again), `interrupted`, `fault` (a fault
+  on the target while handling it, answered `failed`; it carries `error`, the
+  exception text, and `record`, `done` or why the record could not be updated).
 - `peer` is the host label the peer gave in `hello`. It is self-asserted and
   identifies nothing; it is logged so a person can tell links apart.
 - `args` is logged **in full**, including every `claude_args` value, since those
@@ -1622,6 +1627,22 @@ fail with "name already held" and report a failure for something that worked.
 - **The target sleeper is awake and mid-turn.** `retire` asks it to sleep and waits
   up to 60 s on the target, as locally, then fails with the local message. The
   requester's 90 s default covers that wait.
+- **A fault on the target while handling a request** (decided by the owner
+  2026-12-10, #132): the record or the audit log fails to read or write, for
+  example `OSError: [Errno 28] No space left on device`. The request is answered
+  `outcome: "failed"`, exit 1, with the exception text, and whether it ran: "It
+  was not run" if its record was still `queued`, "It was started, so its effect
+  may be partial" if `running`, "Whether it ran is not known" if the record
+  could not be read. Its record is then stored `done` with that answer if it can
+  be written, so a resend gets the same `failed` from the record. A record that
+  was already `done` when the fault hit (the fault was in its audit line) keeps
+  its stored result, and that is the answer, since every resend gets it too. The
+  fault is put on the peer record's note, with whether the record could be
+  updated, and logged as a `fault` line if the log can be written. It is never
+  treated as "another process holds it": that would leave the request waiting
+  for an answer nothing writes, with no trace (#55; CLAUDE.md rule 7). What a
+  resend gets when the record could **not** be updated is open
+  (`open-questions.md`).
 - **Duplicated on reconnect.** Covered by the idempotency record above.
 - **The requesting CLI is killed** before its timeout. Its `.json` or `.sent` file
   stays, but the bridge sends it only until `expires_at` and then renames it
