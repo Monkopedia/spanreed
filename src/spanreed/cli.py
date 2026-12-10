@@ -556,8 +556,9 @@ def _ensure_registered(store: StateStore, agent_id: str) -> None:
     table in ``docs/protocol.md`` ("What `pid` means") say why, and
     ``tests/unit/test_pid_invariant.py`` pins them:
 
-    - **cwd-derived id**: the anchor found no row, so the id is not known to be
-      this session's. It may be another directory's, or our own before anything
+    - **cwd-derived id**: the anchor found no live row, or two or more (which
+      resolution skips as ambiguous), so the id is not known to be this
+      session's. It may be another directory's, or our own before anything
       registered it. Stamping ``$CLAUDE_PID`` on a foreign id would never decay:
       ``is_stale`` would confirm it, and the resolver would then find two live
       entries claiming one pid. A shell pid fails closed instead: the stub lives

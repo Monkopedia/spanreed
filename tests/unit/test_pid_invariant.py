@@ -16,6 +16,7 @@ are what distinguish them.
 
 from __future__ import annotations
 
+import io
 import os
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -24,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from spanreed import cli, mcp_server
+from spanreed.bridge import Bridge
 from spanreed.protocol import Agent
 from spanreed.sleepers import SleeperRecord
 from spanreed.store import StateStore
@@ -77,6 +79,13 @@ def _with_override(writer: Callable[[pytest.FixtureRequest], str]) -> Callable[.
 
 
 def _mirror(_request: pytest.FixtureRequest) -> str:
+    """Mirror a peer's agent through the bridge's own frame handling.
+
+    Through ``Bridge``, not ``StateStore.sync_remote_agents``: the row's pid is
+    whatever the bridge passes the store, so calling the store with a chosen
+    pid would never check that the bridge passes its own. The remote agent's
+    pid (12) differs from the bridge's, so recording it would also fail.
+    """
     remote = Agent(
         agent_id="agent-remote",
         name="remote",
@@ -84,7 +93,11 @@ def _mirror(_request: pytest.FixtureRequest) -> str:
         pid=12,
         last_seen=datetime.now(UTC),
     )
-    StateStore().sync_remote_agents("peerhost", [remote], owner_pid=4343, owner_pid_start=None)
+    bridge = Bridge(io.BytesIO(), io.BytesIO(), "localhost", StateStore())
+    bridge._handle_frame("hello", {"kind": "hello", "host": "peerhost"})  # pyright: ignore[reportPrivateUsage]
+    bridge._handle_frame(  # pyright: ignore[reportPrivateUsage]
+        "registry", {"kind": "registry", "agents": [remote.model_dump(mode="json")]}
+    )
     return "agent-remote@peerhost"
 
 
@@ -131,7 +144,7 @@ TABLE: list[tuple[str, Callable[[pytest.FixtureRequest], str], dict[str, int]]] 
     ("register --pid", _cli("register", "--pid", "4242"), _constant(4242)),
     ("_ensure_registered, cwd-derived id", _cli("focus", "f"), _constant(PARENT)),
     ("_ensure_registered, override set", _with_override(_cli("focus", "f")), _constant(PARENT)),
-    ("mirrored @peer row", _mirror, _constant(4343)),
+    ("mirrored @peer row", _mirror, _constant(os.getpid())),
     ("sleeper row, asleep", _sleeper, _constant(0)),
     ("codex worker", _codex_worker, _constant(os.getpid())),
     # OPEN, #39: whether the MCP tool should anchor on getppid() at server start
