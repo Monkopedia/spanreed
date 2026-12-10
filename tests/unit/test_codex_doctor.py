@@ -111,6 +111,12 @@ class TestAuthRedaction:
 class TestAgainstAStubServer:
     """End to end against the stub, for the paths that do not need a real model."""
 
+    @pytest.fixture(autouse=True)
+    def _isolated_state(self, monkeypatch: pytest.MonkeyPatch, state_root: Path) -> None:
+        # Step 0 probes the worker log directory under the state root, which
+        # would otherwise be the developer's live ~/.claude/spanreed (#150).
+        monkeypatch.setenv("SPANREED_STATE_ROOT", str(state_root))
+
     def test_no_codex_on_path_fails_step_zero(self, tmp_path: Path, monkeypatch: Any) -> None:
         monkeypatch.setenv("PATH", str(tmp_path / "empty"))
         monkeypatch.setenv("CODEX_HOME", str(tmp_path))
