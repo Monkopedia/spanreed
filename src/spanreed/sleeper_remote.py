@@ -247,7 +247,12 @@ class Target:
                 op, expires_at = _parse(frame, now)
             except _Invalid as exc:
                 result = self._result(request_id, "invalid", stderr=f"invalid: {exc}")
-                self._log_once("invalid", frame, result)
+                try:
+                    self._log_once("invalid", frame, result)
+                except Exception as log_exc:  # answered from memory alone: see fault()
+                    failed = self.fault(request_id, log_exc, frame=frame, in_memory_only=True)
+                    assert failed is not None
+                    return Receipt("reply", request_id, failed)
                 return Receipt("reply", request_id, result)
             with self._lock():
                 return self._receive_locked(request_id, frame, op, expires_at, now, created)
@@ -418,6 +423,7 @@ class Target:
         *,
         frame: dict[str, Any] | None = None,
         ours: bool | None = None,
+        in_memory_only: bool = False,
     ) -> dict[str, Any] | None:
         """Answer a request a fault hit here: ``failed``, with the exception text.
 
@@ -443,10 +449,16 @@ class Target:
         line if the log can be written. A record that cannot be updated leaves
         the answer in memory for this bridge process, and every resend it
         receives gets it. Never raises.
+
+        ``in_memory_only`` is for a fault on the ``invalid`` line: an invalid
+        request keeps no record, and a resend is judged invalid before any
+        record is looked up, so only the memory can give it the same answer.
+        After a restart a resend is judged ``invalid`` again (no record, the
+        existing rule).
         """
         error = f"{type(exc).__name__}: {exc}"
         check = f"Check `spanreed sleeper list --host {self.self_host}`."
-        op: object = None
+        op: object = frame.get("op") if frame is not None else None
         stored: str | None = None  # what became of the record, for the note
         store_error: str | None = None
         result = self._result(
@@ -463,56 +475,65 @@ class Target:
             f"It was not run."
         )
         deferred_to: int | None = None
-        try:
-            with self._lock():
-                record = self._read(request_id)
-                if record is None:
-                    if frame is None:
-                        raise FileNotFoundError(f"its record {self._path(request_id)} is missing")
-                    op = frame.get("op")
-                    result["stderr"] = not_run
-                    if not self._write_new(request_id, frame, self._clock(), "done", result):
-                        raise FileExistsError("a record for it appeared meanwhile")
-                    stored = "a record was written for it, stored as failed"
-                else:
-                    op = record.request.get("op")
-                    mine = (
-                        ours
-                        if ours is not None
-                        else (record.bridge_pid, record.bridge_pid_start)
-                        == (self.bridge_pid, self.bridge_pid_start)
-                    )
-                    if record.state == "done":
-                        assert record.result is not None
-                        result = record.result
-                        stored = "its result was already stored, and that is the answer"
-                    elif not mine and process_is_alive(record.bridge_pid, record.bridge_pid_start):
-                        deferred_to = record.bridge_pid
+        if in_memory_only:
+            result["stderr"] = not_run
+            self._remember(request_id, result)
+        else:
+            try:
+                with self._lock():
+                    record = self._read(request_id)
+                    if record is None:
+                        if frame is None:
+                            raise FileNotFoundError(
+                                f"its record {self._path(request_id)} is missing"
+                            )
+                        op = frame.get("op")
+                        result["stderr"] = not_run
+                        if not self._write_new(request_id, frame, self._clock(), "done", result):
+                            raise FileExistsError("a record for it appeared meanwhile")
+                        stored = "a record was written for it, stored as failed"
                     else:
-                        result["stderr"] = (
-                            f"failed: a fault on {self.self_host} while handling this request: "
-                            f"{error}. It was started, so its effect may be partial. {check}"
-                            if record.state == "running"
-                            else not_run
+                        op = record.request.get("op")
+                        mine = (
+                            ours
+                            if ours is not None
+                            else (record.bridge_pid, record.bridge_pid_start)
+                            == (self.bridge_pid, self.bridge_pid_start)
                         )
-                        self._write(
-                            request_id,
-                            record.model_copy(
-                                update={
-                                    "state": "done",
-                                    "result": result,
-                                    "bridge_pid": self.bridge_pid,
-                                    "bridge_pid_start": self.bridge_pid_start,
-                                }
-                            ),
-                        )
-                        stored = "its record was stored as failed"
-        except Exception as write_exc:
-            store_error = f"{type(write_exc).__name__}: {write_exc}"
-            with _unrecorded_lock:
-                _unrecorded[self._memo_key(request_id)] = result
+                        if record.state == "done":
+                            assert record.result is not None
+                            result = record.result
+                            stored = "its result was already stored, and that is the answer"
+                        elif not mine and process_is_alive(
+                            record.bridge_pid, record.bridge_pid_start
+                        ):
+                            deferred_to = record.bridge_pid
+                        else:
+                            result["stderr"] = (
+                                f"failed: a fault on {self.self_host} while handling this request: "
+                                f"{error}. It was started, so its effect may be partial. {check}"
+                                if record.state == "running"
+                                else not_run
+                            )
+                            self._write(
+                                request_id,
+                                record.model_copy(
+                                    update={
+                                        "state": "done",
+                                        "result": result,
+                                        "bridge_pid": self.bridge_pid,
+                                        "bridge_pid_start": self.bridge_pid_start,
+                                    }
+                                ),
+                            )
+                            stored = "its record was stored as failed"
+            except Exception as write_exc:
+                store_error = f"{type(write_exc).__name__}: {write_exc}"
+                self._remember(request_id, result)
         if deferred_to is not None:
             record_state = f"held by live bridge pid {deferred_to}"
+        elif in_memory_only:
+            record_state = "none: an invalid request keeps no record; answer kept in memory"
         elif store_error is None:
             record_state = "done"
         else:
@@ -539,6 +560,12 @@ class Target:
             text += (
                 f"Its record is held by another live bridge process (pid {deferred_to}), "
                 f"which answers it; it is sent from here when the record turns done."
+            )
+        elif in_memory_only:
+            text += (
+                f"It was answered '{result['outcome']}'. An invalid request keeps no record, "
+                f"so this bridge process keeps the answer in memory and gives it to any resend "
+                f"while it lives; after a restart a resend is judged invalid again."
             )
         elif store_error is None:
             text += f"It was answered '{result['outcome']}'; {stored}."
@@ -649,6 +676,11 @@ class Target:
 
     def _memo_key(self, request_id: str) -> tuple[Path, str, int, int | None, str]:
         return (self.store.root, self.peer, self.bridge_pid, self.bridge_pid_start, request_id)
+
+    def _remember(self, request_id: str, result: dict[str, Any]) -> None:
+        """Keep a fault's answer for this bridge process's resends (see :meth:`fault`)."""
+        with _unrecorded_lock:
+            _unrecorded[self._memo_key(request_id)] = result
 
     def _unrecorded(self, request_id: str) -> dict[str, Any] | None:
         """This bridge process's ``failed`` answer to a fault it could not record, if any."""

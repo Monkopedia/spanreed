@@ -503,6 +503,40 @@ class TestOnTheTarget:
             _wait(lambda: len(peer.frames("sleeper-op-result")) == 2)
             assert peer.frames("sleeper-op-result")[1] == result
 
+    def test_a_record_read_fault_while_watching_is_answered_and_the_link_stays_up(
+        self, store: StateStore, tools: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 6285143877: the watch polls on the main loop; a read fault there must
+        answer ``failed``, not raise and end the link."""
+        store.set_sleeper_remote_access(tools)
+        sent = op_frame("list")
+        holder = os.getppid()
+        record = RequestRecord(
+            request=sent,
+            received_at=datetime.now(UTC),
+            bridge_pid=holder,
+            bridge_pid_start=pid_start_time(holder),
+            state="running",
+        )
+        records = store.root / "sleeper-ops" / "in" / "adolin"
+        records.mkdir(parents=True)
+        (records / f"{sent['request_id']}.json").write_text(record.model_dump_json())
+        text = f"OSError: [Errno {errno.ENOSPC}] {os.strerror(errno.ENOSPC)}"
+        with fake_peer(store) as peer:
+            peer.send(sent)
+            time.sleep(0.3)
+            assert peer.frames("sleeper-op-result") == []  # on the watch
+
+            def full_disk(*_a: object, **_k: object) -> None:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+            monkeypatch.setattr(Target, "_read", full_disk)
+            _wait(lambda: len(peer.frames("sleeper-op-result")) == 1)
+            (result,) = peer.frames("sleeper-op-result")
+            assert (result["outcome"], result["exit"]) == ("failed", 1)
+            assert text in result["stderr"]
+            assert peer.thread.is_alive()
+
     def test_a_sleeper_op_the_reader_cannot_handle_is_not_blamed_on_version_skew(
         self, store: StateStore, monkeypatch: pytest.MonkeyPatch
     ) -> None:

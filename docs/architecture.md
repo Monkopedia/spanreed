@@ -1489,7 +1489,8 @@ expired-on-arrival request writes one line.
   the idempotency record without running again), `interrupted`, `fault` (a fault
   on the target while receiving or running it, answered `failed`; it carries
   `error`, the exception text, and `record`: `done`, why the record could not be
-  updated, or the live bridge that holds it). A fault on receipt can leave
+  updated, the live bridge that holds it, or `none` for an invalid request, whose
+  answer is kept in memory). A fault on receipt can leave
   `fault` as the request's only line, with no `received` before it.
 - `peer` is the host label the peer gave in `hello`. It is self-asserted and
   identifies nothing; it is logged so a person can tell links apart.
@@ -1645,7 +1646,11 @@ fail with "name already held" and report a failure for something that worked.
   started, so its effect may be partial" if `running`, "Whether it ran is not
   known" if the record could not be read. Its record is then stored `done` with
   that answer if it can be written (created, if there was none), so a resend
-  gets the same `failed` from the record. Two records keep their own answer, as
+  gets the same `failed` from the record. A fault on the `invalid` line is the
+  exception: an invalid request keeps no record, and a resend is judged
+  invalid before any record is looked up, so that `failed` answer is kept in
+  memory only (below), and after a restart a resend is answered `invalid`
+  again. Two records keep their own answer, as
   for any resend. One already `done` when the fault hit (the fault was in its
   audit line) keeps its stored result, and that is the answer, since every
   resend gets it too. One `queued` or `running` in another live bridge process

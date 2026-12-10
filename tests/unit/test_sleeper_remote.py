@@ -1010,6 +1010,7 @@ class TestFaultOnReceipt:
         assert ENOSPC_TEXT in result["stderr"]
         assert "Whether it ran is not known" in result["stderr"]
         assert ENOSPC_TEXT in notes[0]
+        assert f"(list, request_id {sent['request_id']})" in notes[0]  # the frame's op
         assert t.receive(sent).result == result
         assert t.result_if_done(sent["request_id"]) == result
 
@@ -1052,3 +1053,60 @@ class TestFaultOnReceipt:
         assert record_of(switched_on, sent["request_id"]).state == "queued"
         assert f"held by another live bridge process (pid {os.getppid()})" in notes[0]
         assert audit(switched_on)[-1]["record"] == f"held by live bridge pid {os.getppid()}"
+
+    def test_a_fault_on_the_invalid_line_gives_every_resend_the_same_failed(
+        self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 6285143877: a resend is judged invalid before any record is looked up,
+        so the answer to a fault on the ``invalid`` line lives in memory, not a record."""
+        notes: list[str] = []
+        t = target(switched_on, note=notes.append)
+        sent = frame("frobnicate")
+        real_log_once = Target._log_once  # pyright: ignore[reportPrivateUsage]
+        failed_once: list[bool] = []
+
+        def invalid_fails_once(
+            self: Target, event: str, frame: dict[str, Any], result: dict[str, Any]
+        ) -> None:
+            if not failed_once:
+                failed_once.append(True)
+                raise ENOSPC
+            real_log_once(self, event, frame, result)
+
+        monkeypatch.setattr(Target, "_log_once", invalid_fails_once)
+        first = t.receive(sent).result
+        assert first is not None
+        assert (first["outcome"], first["exit"]) == ("failed", 1)
+        assert first["stderr"].endswith(f"{ENOSPC_TEXT}. It was not run.")
+        # The disk has recovered: the resend still gets the same failed, not invalid.
+        assert t.receive(sent).result == first
+        assert not list((switched_on.root / "sleeper-ops" / "in").rglob("*.json"))
+        assert f"(frobnicate, request_id {sent['request_id']})" in notes[0]
+        assert "keeps no record" in notes[0]
+        fault = next(x for x in audit(switched_on) if x["event"] == "fault")
+        assert fault["record"].startswith("none: an invalid request keeps no record")
+        # After a restart (another bridge process) the existing rule: judged invalid again.
+        later = target(switched_on, bridge_pid=os.getppid(), bridge_pid_start=None)
+        again = later.receive(sent).result
+        assert again is not None and again["outcome"] == "invalid"
+
+    def test_a_record_read_fault_on_the_watch_is_answered_not_raised(
+        self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 6285143877: ``result_if_done`` runs on the bridge's main loop, where a
+        raise ends the link. A read fault there is answered ``failed`` instead."""
+        sent = frame("list")
+        holder = target(switched_on, bridge_pid=os.getppid(), bridge_pid_start=None)
+        assert holder.receive(sent).action == "run"
+        notes: list[str] = []
+        t = target(switched_on, note=notes.append)
+        assert t.receive(sent).action == "wait"
+        monkeypatch.setattr(Target, "_read", raise_enospc)
+
+        result = t.result_if_done(sent["request_id"])
+
+        assert result is not None
+        assert (result["outcome"], result["exit"]) == ("failed", 1)
+        assert ENOSPC_TEXT in result["stderr"]
+        assert ENOSPC_TEXT in notes[0]
+        assert t.receive(sent).result == result
