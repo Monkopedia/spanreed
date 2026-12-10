@@ -144,6 +144,28 @@ Out-of-scope explicitly:
 
 (So were headless workers, in the first line of this section. A **Codex worker** is one: no human attached, woken only by mail. That is now an in-design feature too — see "Codex workers" below. The reason the original exclusion held was that headless agents had other handles and did not need the bus; a Codex session has no such handle, which is exactly why it needs one.)
 
+## Two callers: sessions and humans
+
+The `spanreed` CLI has two callers, and both are supported:
+
+- **A Claude session**, through its SessionStart hook, its Monitor and its Bash tool. Claude Code sets `$CLAUDE_PID` for these processes, so the caller is *anchored* to a session.
+- **A human at a terminal**, inspecting or using the bus by hand. No `$CLAUDE_PID` is set, so the caller is *unanchored*, and there is no session to belong to.
+
+The human path is a supported caller, not something tolerated because nothing forbids it. These properties follow from that:
+
+- **`focus`, `status` and `name` auto-register** when the caller has no registry row (`_ensure_registered` in `cli.py`), because a human has no SessionStart hook to register them first.
+- **`os.getppid()` is the correct pid for a human at an interactive terminal.** Their shell is the process whose liveness the row tracks, so the row is listed while that shell runs. It is not a fallback tolerated for lack of an anchor. (For a script, `make` recipe or cron job, which are also unanchored, the parent dies at end-of-line and `getppid()` is only the least-wrong proxy. [`protocol.md`](protocol.md#what-pid-means) says why that is kept.)
+- **A shell-parented row is legitimate on this path.** It is not evidence of #29's bug, where a session's own row recorded the Bash tool's shell. Inside a session, a shell-parented row for the session's own id is that bug.
+
+The two callers differ in whether `$CLAUDE_PID` is set, and rules correct for one are routinely wrong for the other. Before this section existed, that difference decided four design arguments: #23 ("fail loudly on ambiguous identity" would have broken pre-registration `focus`/`status`/`name`), #29 twice (a guard refusing a shell pid would have called a human's correct answer a defect, and the write-time rule needed a branch for an unset `$CLAUDE_PID`), and #37 (the refusal guard needed a test that a human registering a foreign id is not refused). A rule about registration or identity has to say which caller it is for. The question to ask of any pid or path a rule relies on: *whose process is this attribute a fact about, and is that the same as the subject?*
+
+**Where the rules are written down.** Which pid each writer records, under each anchor state, is the table in [`protocol.md`, "What `pid` means"](protocol.md#what-pid-means); its *unanchored* column is the human path. How a command resolves the caller's identity, falling back to the cwd for a human, is "Resolving" under "Identity model" in the same file. This section does not repeat either. `tests/unit/test_pid_invariant.py` pins the table, and `test_a_human_at_a_terminal_still_gets_their_shell` (`tests/integration/test_cli.py`) pins the human path for `register`.
+
+Two rows of that table were decided or left open under #38:
+
+- **The `_ensure_registered` stub keeps `getppid()` when `SPANREED_AGENT_NAME` is set**, anchored or not. This is a documented exemption from the invariant, decided by the owner on 2026-11-25: the variable is inherited by child processes and nothing authenticates it, so recording `$CLAUDE_PID` would let a child session stamp its liveness onto the parent's id, which fails open. The cost is that a stub created this way inside a session leaves `list_agents` when the Bash tool's shell exits.
+- **The MCP `register_agent` tool is open**, pending [#39](https://github.com/Monkopedia/spanreed/issues/39). MCP server processes receive no `$CLAUDE_PID`, so the tool records the `pid` its caller passes, unchecked. Whether it should anchor on `getppid()` at server start or require an explicit pid is undecided.
+
 ## Codex workers
 
 A **Codex worker** is a bus agent with no human attached: a long-lived process that owns one
