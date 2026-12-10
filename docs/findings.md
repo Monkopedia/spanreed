@@ -677,3 +677,143 @@ observations.
 
 Not checked: whether a session file's `sessionId` changes after `/clear`, and whether its
 `cwd` follows the session or stays where it started.
+
+## Test 15: Can another process wake an Antigravity CLI session? (2026-12-10)
+
+For "Antigravity sessions" (architecture.md, #140). Antigravity CLI (`agy`) 1.5.28, Linux,
+kaladin, authenticated with a Gemini API key. Two sets of measurements from the same day:
+
+- **#140**: made in `~/antigravity-lab`, a scratch area outside the repo, and written up in the
+  issue.
+- **design**: made while writing the design, with `agy` in tmux, launched from that lab's
+  already-trusted workspace. A throwaway workspace plugin there carried logging hooks
+  (SessionStart, PreInvocation, Stop) and a stub MCP server. `~/.gemini` was backed up first and
+  restored afterwards, and the plugin was removed. Six short model turns were used.
+
+Every point is **measured** unless marked *inferred*.
+
+**The wake works (#140).**
+
+1. Launch `agy` with `ANTIGRAVITY_SERVER_CSRF_TOKEN=<a token we generate>` in its environment.
+   The server takes that value as its CSRF token.
+2. `agy` holds two loopback listening sockets, found through `/proc/<pid>/fd` and
+   `/proc/<pid>/net/tcp{,6}`. One is HTTPS and answers plain HTTP with 400. The other answers
+   `POST /exa.language_server_pb.LanguageServerService/Heartbeat` with 200 when the header
+   `x-codeium-csrf-token: <token>` is set.
+3. `POST .../LanguageServerService/SendAgentMessage` with that header and the body
+   `{"recipient": "<conversation id>", "content": "...", "senderId": "...", "displayTitle": "..."}`
+   returns HTTP 200 `{}`. The idle TUI starts a turn at once, in the window being watched, and
+   the text arrives in that turn. A message asking the agent to ask the user something put an
+   `ask_question` pick-list in that TUI. History does not fork, because the process that owns the
+   conversation ran the turn.
+
+**What fails (#140).**
+
+- **`agy`'s own `send_message` tool, sent from another `agy` process**, reports "Message sent",
+  but the *sender's* process loads the conversation cold from disk and runs the turn there. The
+  open TUI shows nothing, the history forks, and a question for the human renders nowhere until
+  the conversation is resumed. This is the split brain of google-antigravity/antigravity-cli#1792.
+- **An Antigravity SDK (`google-antigravity` 0.1.24) agent calling `send_message`** fails with
+  `recipient "<id>" not found`, because it runs a separate harness.
+- **A JSON file written into `brain/<id>/.system_generated/messages/`** is never read. It also
+  needs a `messages/undelivered/<id>` marker, and even with the marker it is read only on the
+  next turn, so it wakes nothing.
+
+The prior art is the `telepathy` tool in ctoforaday/special-circumstances (`plugins/gray-area`).
+It makes the same `SendAgentMessage` call, but only to the Remote Control daemon, so it wakes
+conversations that no TUI holds.
+
+**The server (design).**
+
+- The language server runs **inside the `agy` process**. The two listeners belong to its pid, and
+  its log says "Starting language server process with pid <the agy pid>". The only other `agy`
+  process seen was the background updater. `agy`'s log names both ports ("listening on random port at N for
+  HTTP"), and they matched what `/proc` showed. Both listeners were on `127.0.0.1`.
+- The server is up, and answers Heartbeat, **before the first prompt**. At that point no
+  conversation exists yet.
+- Heartbeat: with our token, 200 and `{"lastExtensionHeartbeat": "<time>"}`. Without a token,
+  401 `{"code": "unauthenticated", "message": "unauthenticated: missing CSRF token"}`. With a wrong
+  token, 401 `invalid CSRF token`. A method that does not exist gets a bare `404 page not found`.
+- **`SendAgentMessage` to a conversation that does not exist returns 200 `{}`**, the same as a
+  success. It also creates `brain/<that id>/.system_generated/messages/<uuid>.json` and an
+  `undelivered/` marker. So it cannot be used as a probe that expects an error. The log shows the
+  server also tried to load the `senderId` (`spanreed-probe`) as a conversation, and logged that
+  it was not found.
+- **Validation errors have no side effects**, and they show the request's field names.
+  `SendAgentMessage` with `{}` gets 400 `invalid_argument: content is required`. A field given a
+  number (`{"recipient": 5}`, and likewise `content`, `senderId`, `displayTitle`) gets 400
+  `invalid value for string field <name>`. **An unknown field is dropped silently**:
+  `{"notARealField": 5}` gets the same `content is required` as `{}`. None of these created
+  anything under `brain/`.
+- **`ConversationService` answers with our token.** `ListConversations` accepted both
+  `x-antigravity-csrf-token` and `x-codeium-csrf-token`. `GetConversation` was called with the
+  first only. `GetConversation` returns
+  `state.runState`: `RUN_STATE_RUNNING` was read mid-turn and `RUN_STATE_IDLE` afterwards. For an
+  unknown id it returns 404 `not_found`. This service is described by a skill shipped inside
+  `agy` (`builtin/skills/conversations/SKILL.md`), which has no method that sends a message.
+- **Our token stays put.** It was not found in any file under `~/.gemini`, nor in `agy`'s log.
+  It is in `/proc/<agy pid>/environ`, mode `0400`, so the same user can read it there.
+- Each launch logs "Spawned background update process". `update_status.json` read "Already on the
+  latest version", so no update was seen happening.
+
+**Hooks and the MCP server (design).**
+
+- **SessionStart fires on the first prompt, not at launch.** It fired 0.56 s after the first
+  prompt was entered, and not during the 45 s the session sat at its prompt before that. This
+  matches the community report in antigravity-cli#1303.
+- **SessionStart does not fire for a resumed conversation.** After a relaunch with
+  `--conversation <id>` and a prompt, PreInvocation and Stop fired, and SessionStart did not.
+- **SessionStart fires again after `/clear`**, at the new conversation's first prompt, with the
+  new id.
+- Every hook got the conversation id twice: as `ANTIGRAVITY_CONVERSATION_ID` in its environment,
+  and as `conversationId` on stdin. Its parent process was the `agy` pid. It inherited the launch
+  environment (`GEMINI_API_KEY` was present). It did **not** get `ANTIGRAVITY_SERVER_CSRF_TOKEN`,
+  `ANTIGRAVITY_LS_ADDRESS` or `ANTIGRAVITY_CSRF_TOKEN`.
+- **The plugin's MCP server** started once per `agy` process, at the first prompt, as a child of
+  `agy`, with the plugin directory as its cwd. It was not restarted by `/clear`. Among
+  `ANTIGRAVITY_*` and `PLUGIN_*` variables it had only `PLUGIN_ROOT`, so no conversation id. Other
+  variables were not checked.
+- **A command the agent runs** gets `ANTIGRAVITY_LS_ADDRESS=localhost:<the HTTP port>`, its own
+  `ANTIGRAVITY_CSRF_TOKEN` (36 characters, not our token), `ANTIGRAVITY_CONVERSATION_ID` and
+  several others. Whether that token is accepted by `SendAgentMessage` was not checked.
+- PreInvocation fired before every model call of a turn (`invocationNum` 0 to 7 in one turn).
+  Stop fired once at the end of each turn, with `terminationReason` `NO_TOOL_CALL` and
+  `fullyIdle: true`.
+- A workspace plugin (`.agents/plugins/<name>/` with `plugin.json`, `hooks.json`,
+  `mcp_config.json`) was loaded with no further step. The log said "loaded 1 named hooks from 1
+  hooks.json file(s)".
+
+**Mid-turn delivery (design; #140 open question 3).**
+
+- With `queuedMessages` unset (its default is `queue`, per `agy`'s changelog), a
+  `SendAgentMessage` sent during a running turn **was read within that turn**. It was sent while
+  a shell command ran. The next model call (PreInvocation `invocationNum` 1, 2 s later) followed,
+  and the turn's final reply did what the message asked. **No second turn followed**: no
+  `invocationNum` 0 and no second Stop. That the message entered at that model call is
+  *inferred* from the timing. `send-immediately` was not tried.
+
+**Which conversation a process holds (design).**
+
+- **A message sent to a conversation that the TUI no longer shows runs a turn there, out of
+  sight.** After `/clear`, a `SendAgentMessage` to the previous conversation returned 200.
+  PreInvocation and Stop fired for the old conversation id, in the same `agy` process, and the
+  screen showed nothing.
+- **`~/.gemini/antigravity-cli/presence/<conversation>.lock` is held**, as an `flock`, by the
+  process that has the conversation open. Tested with `flock -n`, which takes the lock when it is
+  free. It was held from launch for the conversation given with `--conversation`, before any
+  prompt. `/clear` released it, and the process at once held the lock of a new conversation, as
+  its only open `presence` file. Lock files stay on disk after `agy` exits.
+- **After `/clear`, the new conversation exists before its first prompt.** `GetConversation`
+  found it, idle. A `SendAgentMessage` to it returned 200, **woke nothing**, and left an
+  `undelivered` marker. When the first prompt was then typed, the turn answered both the prompt
+  and the earlier message, and the marker was gone. A message to a conversation that has had no
+  turn is held until its next turn, not lost.
+
+**Version and install (design).** `agy --version` prints the bare version (`1.5.28`). `agy
+plugin install <target>` takes a directory. `agy --help` lists `--log-file`, `--conversation`,
+`-c`/`--continue` and `--settings`. No flag or setting to turn the updater off was found.
+
+Not measured: a Google-account (OAuth) login (#140 open question 5); `runState` while a
+permission prompt or `ask_question` waits; `/resume` inside the TUI; a plugin installed with
+`agy plugin install` rather than discovered in a workspace; `injectSteps` output (every hook
+returned `{}`); macOS; any other `agy` version.

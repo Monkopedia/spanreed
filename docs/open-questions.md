@@ -322,6 +322,91 @@ answer, A2, A14 and A15 are moot.
   a plain one: it writes the record, then the row, and a crash between the two leaves a record
   that the registry listing already covers.
 
+## Antigravity sessions (designed, not built)
+
+Design in [`architecture.md`](architecture.md#antigravity-sessions), evidence in
+[findings.md, Test 15](findings.md#test-15-can-another-process-wake-an-antigravity-cli-session-2026-12-10).
+The request is #140: `agy` sessions on the bus, with a live wake of the idle TUI. One policy is
+already the owner's (2026-12-10, on #140): check the version and warn on every launch, and never
+pin `agy`. G1 to G5 are #140's five open questions. G6 to G11 came up while designing. **All are
+open.** Each has a recommendation, and the design is written as if each one is taken.
+
+- **G1. Full message or doorbell in `SendAgentMessage`'s `content`.** *Recommendation: a
+  doorbell* naming the count, each sender and `msg_id`, and telling the agent to call
+  `recv_messages`. Why: the trust model already makes a wake signal a poke and a body data
+  fetched through `recv_messages`. It keeps bus mail out of an undocumented channel. And `agy`
+  stores every `content` it is sent under `~/.gemini/antigravity-cli/brain/` (measured), which
+  would be a second copy of the mail outside the state root. The cost is one tool call per wake.
+  Rule 7 is met by putting the senders and ids in the doorbell, which the person sees in the TUI.
+- **G2. Where the launcher records pid, port and token, and how a stale record is found.**
+  *Recommendation: `agy/<pid>.json`, with the token alone in `agy/<pid>.token` (`0600`), keyed by
+  the `agy` pid. Stale by pid and start time, the test used everywhere else.* This departs from
+  #140's sketch, which keyed the record by conversation. The conversation in one process changes
+  with `/clear` and `/resume`, and none exists before the first prompt (measured). So it is a
+  field, and the pid is the key. The token is kept out of the record so that the record can be
+  printed.
+- **G3. A ring that arrives mid-turn.** Measured: with `queuedMessages` at its default (`queue`),
+  it was read at the running turn's next model call, and no extra turn followed.
+  *Recommendation: ring whatever the run state is, and never change the person's
+  `queuedMessages`.* It is their setting, and the measured default already does the right thing.
+  Under `send-immediately`, a ring may interrupt their turn (not measured). That is the
+  behaviour they chose for their own follow-ups.
+- **G4. Registration, given that SessionStart fires only on the first prompt** (measured,
+  confirming antigravity-cli#1303) **and not at all for a resumed conversation** (measured).
+  *Recommendation:* (a) the launcher writes the registry row at launch, so the session is on the
+  bus at once; (b) SessionStart and Stop record the conversation id, Stop covering a resumed
+  conversation at the end of its first turn; (c) before each ring, check that `agy` still holds
+  the conversation's presence lock, so a ring never goes to a cleared conversation, where it
+  would run a turn out of sight (measured); (d) **accept** that a fresh session cannot be woken
+  before its first prompt, and say so on the bus (`wake: no_conversation`). The alternative to
+  (d), starting a conversation at launch with `agy -i`, costs a model turn on every launch.
+  (c) adds one more undocumented internal. Without it, the split brain this design exists to
+  avoid comes back through our own stale id.
+- **G5. Google-account (OAuth) login.** Only an API key was tested. *Recommendation: do not gate
+  on the auth mode, and list OAuth as not verified.* Spanreed never touches the credential: the
+  launcher passes the environment through unchanged. The probe runs whatever the login is, so if
+  OAuth changes how the server treats our token, that shows up as `wake: off` with the failed
+  check named, not as a silent failure.
+- **G6. Who rings.** *Recommendation: a waker on the receiving side,* forked by the launcher, one
+  per `agy` process, tailing that agent's inbox like Claude's Monitor. The alternative is for
+  every sender to ring: the MCP `send_message`, the CLI `send`, and the `conjoin` bridge writing
+  mirrored mail. That spreads the undocumented call and the token to every writer, and needs
+  each to read another session's token. A waker on the receiving side gets mail from `conjoin`
+  with no change, because the bridge already writes into the inbox.
+- **G7. A next-turn notice.** #140 says that when the wake is off, "mail waits until the agent's
+  next turn", but nothing would surface it at that turn. *Recommendation: a PreInvocation hook
+  that, at `invocationNum` 0, injects the doorbell for mail that no ring has announced.* It uses
+  only documented hook behaviour, so it keeps working when the undocumented wake breaks. It also
+  covers held, unconfirmed and pre-conversation mail. Its cost is a hook process before every
+  model call, which returns at once except at the start of a turn.
+- **G8. The agent's id.** *Recommendation: `agent-<N>`, where `--name N` defaults to
+  `agy-<basename of cwd>`. Refuse while a live row holds it under another pid* (the Codex
+  worker's rule). The cwd-derived `agent-<hash>` is a Claude session's id in the same directory,
+  and an `agy` agent and a Claude agent sharing one inbox would each take the other's mail. Same
+  basenames in different directories collide only while both are live, and then the second
+  launch is refused with the first one's pid.
+- **G9. How the hook and the MCP server are installed.** *Recommendation: a native `agy` plugin
+  in this repository (`plugins/spanreed-agy/`), installed with `agy plugin install <dir>`*,
+  rather than edits to the person's `~/.gemini/config/hooks.json` and `mcp_config.json`. The
+  plugin format is documented, `agy plugin install` exists, and the plugin can be uninstalled
+  whole. Merging into someone's own JSON files is easy to get wrong and hard to undo cleanly. A
+  workspace plugin was measured to load. A plugin installed globally with `agy plugin install`
+  was not.
+- **G10. The behavioural probe.** #140 specifies a `SendAgentMessage` to a conversation that does
+  not exist, expecting the measured error. Measured since: that call returns 200 `{}`, the same as
+  a success, and creates a directory for that id under `brain/`. *Recommendation: replace it with
+  validation probes that have no side effect* (architecture.md, "Version policy"): Heartbeat
+  with and without the token, `SendAgentMessage` `{}`, a wrongly typed value in each of the four
+  fields, and `GetConversation` with a random id. Then confirm each real ring by watching
+  `runState`. The field checks matter because the server drops unknown fields silently
+  (measured), so a renamed field would otherwise send an empty message with no error. This
+  changes how a policy the owner set is carried out, not the policy itself.
+- **G11. What `--doctor` runs by default.** *Recommendation: no model call.* It starts a
+  throwaway `agy` under a pseudo-terminal with no prompt, probes it and kills it. That works
+  because the server is up before any prompt (measured). A full wake test needs two model turns
+  (one to make a conversation, one rung), and is left out of v1. If the owner wants it, it would
+  be opt-in (`--doctor --wake-test`), because it spends quota.
+
 ## Out-of-scope (for now)
 
 - Persistence across machine reboots
