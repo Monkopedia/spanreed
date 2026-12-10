@@ -19,7 +19,7 @@ codex/<name>.log        per-Codex-worker log: startup config, every turn, every
                         approval decision (both outcomes). Never a credential.
 sleepers/<name>.json    one record per sleeper: the source of truth for its presence
 sleepers/<name>.lock    that sleeper's flock; never deleted, not even by retire
-sleeper-ops/out/<peer>/ requests this host's CLI has asked a peer to run (#86; the bridge's side is built)
+sleeper-ops/out/<peer>/ requests this host's CLI has asked a peer to run (#86)
 sleeper-ops/in/<peer>/  one idempotency record per request a peer asked this host to run (#86),
                         and .lock, the flock every change to those records is made under
 logs/sleeper-ops.jsonl  audit log of every remote sleeper operation this host received (#86)
@@ -40,7 +40,8 @@ name from the id.
 (#86), which is being built in stages. The target's side, which writes `sleeper-ops/in/` and
 the audit log (`sleeper_remote.py`), is built, and so is the bridge's side of
 `sleeper-ops/out/` (`sleeper_spool.py`): it sends, resends, expires and answers what it finds
-there. The `--host` commands that write requests into it are not built yet. The file states,
+there, and so are the `--host` commands that write requests into it and wait for the reply
+(`sleeper_request.py`). The file states,
 the idempotency record and the audit line are specified in
 [`architecture.md`](architecture.md#managing-a-peers-sleepers-over-conjoin-86).
 
@@ -188,7 +189,7 @@ One record per peer host a `spanreed conjoin` bridge has ever attached here. Wri
 bridge process supports; it is `null` on a record written by a `spanreed` older than the field.
 `peer_features` is what the peer listed in its `hello`, and is `null` when its `hello` had no
 `features` field (a peer too old to say), or one that was not a list of strings (noted on the
-record). The CLI will read both before it writes a remote sleeper request (#86 stage 3), so
+record). The CLI reads both before it writes a remote sleeper request (#86), so
 neither an older peer nor an older `conjoin` already running here can swallow one silently.
 The bridge checks `peer_features` too: it sends no request to a peer that did not list
 `sleeper-ops`, and notes on the record each request it holds back. A held request never sent
@@ -465,8 +466,8 @@ The `spanreed` CLI wraps the same operations for shell/script use and is what th
 | `spanreed sleeper retire N` | Delete an asleep sleeper's record and row. Its inbox is kept |
 | `spanreed sleeper wake N` | Wake it by hand, by the same path a message takes. Exit 1 if the wake failed (the reason is printed and recorded) |
 | `spanreed sleeper attach N` | `tmux attach` to the sleeper's current session, whatever its generation |
-| `spanreed sleeper create\|list\|wake\|sleep\|retire --host PEER ... [--timeout S]` | *Designed (#86), not built.* Run the operation on a conjoined peer, through this host's bridge to it. Arguments are sent as typed and validated again by the peer; `create --cwd` must be absolute or start with `~`. `--timeout` is at most 600 s and is also the request's lifetime: it is never sent or resent after it. Output is the peer's, each line prefixed `[PEER] `. Exit 0 ok; 1 it ran on the peer and failed; 2 nothing was run (no bridge, a bridge or peer too old, bad argument, timed out before sending, expired); 3 sent, outcome unknown; 4 refused by the peer. `attach --host` prints the ssh command to run instead |
-| `spanreed sleeper remote-access show\|on\|off` | *Built (#86 stage 1); no peer can reach it until the bridge carries the frames.* One switch per machine, off by default: while on, every conjoined peer may manage this host's sleepers, which lets it **run commands as this user**: roughly the access ssh gives, but in both directions, and transitive, since conjoining with someone trusts their entire bus and network (see `architecture.md`, "What turning it on grants"). `on` refuses unless stdin is a TTY and this host's label is typed back, a guard against accidents, not against agents, since any process running as the user can write the `config.json` key itself. It records `PATH` for remote creates. Read per request |
+| `spanreed sleeper create\|list\|wake\|sleep\|retire --host PEER ... [--timeout S]` | *Built (#86); not yet run between real hosts.* Run the operation on a conjoined peer, through this host's bridge to it. Arguments are sent as typed and validated again by the peer; `create --cwd` must be absolute or start with `~`. `--timeout` is at most 600 s and is also the request's lifetime: it is never sent or resent after it. Output is the peer's, each line prefixed `[PEER] `. Exit 0 ok; 1 it ran on the peer and failed; 2 nothing was run (no bridge, a bridge or peer too old, bad argument, timed out before sending, expired); 3 sent, outcome unknown; 4 refused by the peer. A reply this host cannot read is never exit 0. `attach --host` prints the ssh command to run instead (exit 2). The rest of the behaviour is in `architecture.md`, "The commands" |
+| `spanreed sleeper remote-access show\|on\|off` | *Built (#86).* One switch per machine, off by default: while on, every conjoined peer may manage this host's sleepers, which lets it **run commands as this user**: roughly the access ssh gives, but in both directions, and transitive, since conjoining with someone trusts their entire bus and network (see `architecture.md`, "What turning it on grants"). `on` refuses unless stdin is a TTY and this host's label is typed back, a guard against accidents, not against agents, since any process running as the user can write the `config.json` key itself. It records `PATH` for remote creates. Read per request |
 | `spanreed conjoin HOST` | Bridge this bus to a peer's over a persistent SSH pipe (`--serve` is the remote plumbing end) |
 
 ## Cross-host bridge wire-format
@@ -567,7 +568,7 @@ The pipe carries newline-delimited JSON frames, each with a `kind`:
   A receiver that gives up waiting for `hello` (`--handshake-timeout`) has ended that attempt, and the decision is **final**: a `hello` that arrives afterwards is ignored, so it opens no peer record and the `registry` frame behind it mirrors nothing. Otherwise the late peer's agents would be mirrored, and its link recorded as attached, under the pid of a `conjoin` that had given up on that attempt, and both would read as live and connected (issue #83). Likewise a `registry` frame that a link's reader applies after that link's teardown is ignored, so it cannot replace the mirror a later connection owns, or bring back rows that were cleared (issue #81). A `hello` the receiver accepted before giving up counts as arriving in time, and the link proceeds normally.
   `features` (#86) lists what the sender's bridge process can carry. The only value so far is `sleeper-ops`. Absent means the sender is too old to say, and the receiver records `peer_features: null`; so does a value that is not a list of strings, which is also noted on the peer record. A receiver older than the field reads only `host` from `hello` and ignores it.
 - `ping` — keepalive; lets each side detect a dead pipe and lets `connect` trigger reconnect.
-- `sleeper-op` (#86; carried by the bridge, but no command writes a request yet) — "run this sleeper operation on your host." Sent by the **main thread** of the requesting bridge, from its request spool. Fields:
+- `sleeper-op` (#86; written by `spanreed sleeper ... --host`) — "run this sleeper operation on your host." Sent by the **main thread** of the requesting bridge, from its request spool. Fields:
   - `request_id`: exactly 32 lowercase hex characters, minted by the requester's CLI. It becomes a file name on both hosts, so a frame whose id does not match is refused with no reply, logged as `invalid`, and noted on the peer record.
   - `expires_at`: an ISO 8601 UTC timestamp, the requester's `created_at` plus its timeout (at most 600 s). The requester's bridge never sends or resends the frame after it. The receiver answers a request with no idempotency record and a passed `expires_at` with `expired`, and never runs it; it also answers `expired` for one whose deadline passes while it waits in the queue. An `expires_at` that is missing, unparseable, or more than 600 s plus a 30 s clock allowance ahead of the receiver's clock is `invalid`.
   - `op` and `args`, as typed by the user, never resolved on the requester:

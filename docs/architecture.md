@@ -474,8 +474,8 @@ Resolved since:
 transcript read-check, waking on mail, the runner, and the Monitor's replay.
 Stage 3: the turn hooks, idle detection, `request_sleep`, and ending Claude.
 Measured end to end in findings Tests 12 and 13. Managing sleepers across
-`conjoin` (#86) is being built in stages, and nothing reaches a peer yet; see
-"Managing a peer's sleepers over `conjoin`".
+`conjoin` (#86) is built (stages 1 to 3) and not yet measured between real hosts;
+see "Managing a peer's sleepers over `conjoin`".
 Adopting a running agent as a sleeper is designed, not built; see "Adopting a running
 agent".
 The resume mechanics are measured in
@@ -1075,7 +1075,7 @@ remote sleeper without it.
 
 ### Managing a peer's sleepers over `conjoin` (#86)
 
-**Status: partly built; no command sends a request yet.** Stage 1 built the target's
+**Status: built, not yet run between real hosts.** Stage 1 built the target's
 side, tested without a second machine: `spanreed sleeper remote-access`, the
 operations shared with the local commands (`sleeper_ops.py`), and the handling of a
 `sleeper-op` frame on the target, with its validation, expiry, idempotency record
@@ -1084,11 +1084,13 @@ in-process pipes: `features` in `hello` and both lists on the peer record, the
 target's reader, worker thread and result (with the registry frame ahead of a
 create's or retire's), the requester's side of the spool (sending, resending on
 attach, expiry, reply files and cleanup; `sleeper_spool.py`), and the start-up
-prune. Nothing writes a request into the spool yet: the `--host` commands, which
-do, are stage 3. Facts below that come from reading the code say
+prune. Stage 3 built the requester's commands, `spanreed sleeper ... --host PEER`
+(`sleeper_request.py`), which write requests into the spool and wait for the
+reply, tested end to end over the same pipes. Measuring it between real hosts is
+stage 4. Facts below that come from reading the code say
 so; everything that needs a measurement is under "Not verified yet (remote
-management)". The question of default-on, and the calls stages 1 and 2 had to make
-where this section is silent, are in
+management)". The question of default-on, the calls stages 1 and 2 had to make
+where this section is silent, and the owner's answers to stage 3's questions, are in
 [open-questions.md](open-questions.md#remote-sleeper-management-86-being-built).
 R9 and R10, which this design raised, are decided (decision 8).
 
@@ -1198,6 +1200,28 @@ spanreed sleeper retire --host PEER X [--timeout S]
   `[PEER] ` so it can't be mistaken for a local result (rule 7: visible, not clean).
   `list --json` prints the target's JSON unprefixed.
 - `--host` naming this host is refused ("that is this machine; drop `--host`").
+  "This host" is `socket.gethostname()`. `PEER` must also pass the check a `hello`
+  label passes (it becomes a directory name), and `--timeout` must be more than 0;
+  either failing is exit 2, before anything is written. `--timeout` without
+  `--host` is refused, exit 2, since it would otherwise be ignored.
+- `--permission-mode` is still checked here against the static `PERMISSION_MODES`
+  with `--host`, exit 2 (owner, 2026-12-10). The target checks it again.
+- The target's `stdout` goes to this host's stdout and its `stderr` to stderr, each
+  line prefixed. `list --host --json` prints the target's `records` only when the
+  answer is `ok`; otherwise nothing goes to stdout, the target's text goes to
+  stderr, prefixed, and the exit is the mapped code (owner, 2026-12-10).
+- **A reply this host cannot read** (an `outcome` it does not know, perhaps from a
+  newer target, or `stdout`, `stderr` or `exit` missing or of the wrong type, or a
+  reply file that is not a JSON object): it prints whatever text the reply has,
+  prefixed, and a line saying it cannot tell how it went. It exits 1 if the reply
+  carries a non-zero integer `exit`, otherwise 3. **Never 0** (owner, 2026-12-10).
+- `requested_by` is `"<user> on <hostname>"`, plus the agent id in parentheses only
+  when it is **anchored**: by `SPANREED_AGENT_NAME`, or by a registry row matching
+  `$CLAUDE_PID`. An id derived from the cwd is left out, since a person at a
+  terminal would be named by wherever they stood (owner, 2026-12-10).
+- **Ctrl-C while waiting** leaves the request in the spool, as "Every request
+  expires" describes: it prints "request X left in the spool; it expires at T",
+  with no traceback, and exits 3 (owner, 2026-12-10).
 - **Exit codes:** `0` the operation ran and succeeded; `1` it ran on the target and
   failed, exactly as the same command would locally (a held name, a refused
   `claude` flag, no such sleeper), was `interrupted`, or hit a fault on the
@@ -1219,7 +1243,11 @@ to run instead**, exiting 2:
 ```
 
 It does not run ssh itself; that would be the per-command ssh carrier decision 1
-ruled out, and it fails on exactly the hosts decision 1 exists for.
+ruled out, and it fails on exactly the hosts decision 1 exists for. The other cases
+(owner, 2026-12-10): a sleeper that is asleep prints `[PEER] sleeper X is asleep…`
+with the `wake --host` command, exit 2; no sleeper of that name prints the target's
+list, prefixed, and says so, exit 1; and a `list` answered anything but `ok` exits
+as `list --host` would. `attach --host` takes the default 30 s timeout.
 
 #### How a CLI call reaches the bridge: a request spool
 
@@ -1758,7 +1786,7 @@ grants").
 #### Not verified yet (remote management)
 
 None of this has been run between real hosts; it is tested over in-process pipes
-only. To measure before the `--host` commands ship:
+only, the `--host` commands included. To measure (stage 4):
 - **The `PATH` a remote create sees** on each end: what the serve end's ssh-launched
   environment holds on kaladin, adolin and the Mac, and whether the `PATH` recorded
   by `remote-access on` finds `claude` from there.
@@ -2243,8 +2271,8 @@ spanreed sleeper retire X     # exits it if awake, deletes the record, removes t
 ```
 
 With `--host PEER`, `create`, `list`, `wake`, `sleep` and `retire` run on a
-conjoined peer instead (designed, not built yet; see "Managing a peer's sleepers over
-`conjoin`"). `attach --host` prints the command to run on the peer.
+conjoined peer instead (built, not yet run between real hosts; see "Managing a peer's
+sleepers over `conjoin`"). `attach --host` prints the command to run on the peer.
 
 `create` refuses a name already held by a live agent or an existing sleeper (the
 same rule as #80). "Held" covers a present agent's **display name** as well as its
