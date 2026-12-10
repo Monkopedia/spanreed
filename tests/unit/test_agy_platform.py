@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -136,3 +137,88 @@ def test_stat_form_per_platform() -> None:
     assert agy_platform.stat_form("linux") == "gnu"
     assert agy_platform.stat_form("darwin") == "bsd"
     assert agy_platform.stat_form("other") is None
+
+
+@linux_only
+def test_process_age_of_self_is_small_and_positive() -> None:
+    age = agy_platform.process_age(os.getpid())
+    assert age is not None and 0 <= age < 3600
+
+
+@linux_only
+def test_linux_lock_table_reports_a_child_flock_then_its_release(tmp_path: Path) -> None:
+    target = tmp_path / "conv.lock"
+    target.write_text("")
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl,sys,time; f=open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX);"
+            " print('held', flush=True); sys.stdin.read()",
+            str(target),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None and child.stdout.readline().strip() == "held"
+        assert agy_platform.lock_holders(target, timeout=1) == {child.pid}
+    finally:
+        assert child.stdin is not None
+        child.stdin.close()
+        child.wait()
+    assert agy_platform.lock_holders(target, timeout=1) == set()
+
+
+def test_linux_lock_table_parsing_skips_waiters(tmp_path: Path) -> None:
+    target = tmp_path / "c.lock"
+    target.write_text("")
+    st = target.stat()
+    dev = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    text = (
+        f"1: FLOCK  ADVISORY  WRITE 4242 {dev} 0 EOF\n"
+        f"1: -> FLOCK  ADVISORY  WRITE 5151 {dev} 0 EOF\n"
+        f"2: POSIX  ADVISORY  WRITE 6161 {dev} 0 EOF\n"
+    )
+    assert agy_platform.lock_holders(target, timeout=1, platform="linux", locks_text=text) == {4242}
+
+
+def test_a_missing_lock_file_has_no_holder(tmp_path: Path) -> None:
+    assert agy_platform.lock_holders(tmp_path / "none", timeout=1, platform="linux") == set()
+
+
+class TestDarwinLockTable:
+    """``lsof -b -F pfl`` (designed, not measured)."""
+
+    def _holders(self, tmp_path: Path, result: tuple[int, str] | None) -> set[int] | None:
+        target = tmp_path / "c.lock"
+        target.write_text("")
+        seen: list[list[str]] = []
+
+        def run(argv: list[str], timeout: float) -> tuple[int, str] | None:
+            seen.append(argv)
+            assert timeout == 1.5
+            return result
+
+        out = agy_platform.lock_holders(target, timeout=1.5, platform="darwin", run=run)
+        assert seen[0][:3] == ["lsof", "-b", "-F"]
+        return out
+
+    def test_a_lock_field_is_a_holder(self, tmp_path: Path) -> None:
+        out = "p4242\nf5\nlW\np5151\nf3\nl \n"
+        assert self._holders(tmp_path, (0, out)) == {4242}
+
+    def test_not_open_by_anyone_is_an_answer(self, tmp_path: Path) -> None:
+        assert self._holders(tmp_path, (1, "")) == set()
+
+    def test_timeout_or_error_cannot_answer(self, tmp_path: Path) -> None:
+        assert self._holders(tmp_path, None) is None
+        assert self._holders(tmp_path, (2, "")) is None
+
+
+def test_run_bounded_kills_on_timeout() -> None:
+    start = time.monotonic()
+    assert agy_platform.run_bounded(["sleep", "5"], 0.2) is None
+    assert time.monotonic() - start < 2
+    assert agy_platform.run_bounded(["sh", "-c", "echo hi"], 2) == (0, "hi\n")

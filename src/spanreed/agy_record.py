@@ -162,6 +162,23 @@ class AgyDir:
         except OSError:
             return None
 
+    def empty_fast(self, pid: int) -> None:
+        """Empty ``.fast``. Done before any record write that sets ``notice_pending``
+        or nulls ``inbox_size_seen`` (architecture.md, "Invariants", 3)."""
+        self.ensure()
+        fd = os.open(self.fast_path(pid), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.close(fd)
+
+    def write_fast(self, pid: int, seen: InboxSeen, inbox: Path) -> None:
+        """``<offset> <inode> <inbox path>`` for the shim, after a record write that left
+        ``notice_pending`` null and ``inbox_size_seen`` set. Atomic, so the shim reads
+        the old value or the new one; an interrupted write leaves the old (or empty)
+        value, which is safe. The path is last so that it may contain spaces."""
+        self.ensure()
+        tmp = self.path / f"{pid}.fast.{os.getpid()}.tmp"
+        write_private_text(tmp, f"{seen.offset} {seen.inode} {inbox}\n")
+        tmp.replace(self.fast_path(pid))
+
     def delete_session(self, pid: int) -> None:
         """Delete the record, the token, the lock and ``.fast``. The log is kept."""
         for path in (
@@ -262,3 +279,58 @@ def last_msg_id(inbox: Path) -> str | None:
         if isinstance(msg_id, str):
             return msg_id
     return None
+
+
+class InboxLine(BaseModel):
+    msg_id: str
+    from_agent: str
+    ts: datetime | None = None
+
+
+class InboxRead(BaseModel):
+    """The lines past a marker, and where the read ended."""
+
+    lines: list[InboxLine]
+    seen: InboxSeen | None
+    """Offset just past the last complete line read, and the inode; ``None`` if no inbox."""
+    marker_found: bool
+
+
+def read_past(inbox: Path, marker: str | None) -> InboxRead:
+    """Every complete line after the one whose ``msg_id`` is ``marker``.
+
+    ``marker`` ``None`` means every line is new. A marker no longer in the inbox
+    (the file was rewritten) also makes every line new, with ``marker_found``
+    false so the caller can say so. Raises ``OSError`` if the inbox exists but
+    cannot be read.
+    """
+    try:
+        fd = os.open(inbox, os.O_RDONLY)
+    except FileNotFoundError:
+        return InboxRead(lines=[], seen=None, marker_found=marker is None)
+    try:
+        inode = os.fstat(fd).st_ino
+        chunks: list[bytes] = []
+        while chunk := os.read(fd, 1 << 20):
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    end = data.rfind(b"\n") + 1
+    parsed: list[InboxLine] = []
+    for raw in data[:end].split(b"\n"):
+        try:
+            obj = json.loads(raw)
+            parsed.append(
+                InboxLine(msg_id=obj["msg_id"], from_agent=obj["from_agent"], ts=obj.get("ts"))
+            )
+        except (ValueError, KeyError, TypeError, ValidationError):
+            continue
+    found = marker is None
+    if marker is not None:
+        for i, line in enumerate(parsed):
+            if line.msg_id == marker:
+                parsed = parsed[i + 1 :]
+                found = True
+                break
+    return InboxRead(lines=parsed, seen=InboxSeen(offset=end, inode=inode), marker_found=found)

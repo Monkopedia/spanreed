@@ -1,0 +1,13 @@
+{
+  "spanreed": {
+    "SessionStart": [
+      {"type": "command", "command": "spanreed agy-hook session-start", "timeout": 5}
+    ],
+    "PreInvocation": [
+      {"type": "command", "command": "./pre-invocation.sh", "timeout": 5}
+    ],
+    "Stop": [
+      {"type": "command", "command": "spanreed agy-hook stop", "timeout": 5}
+    ]
+  }
+}

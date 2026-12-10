@@ -472,9 +472,11 @@ Resolved since:
 **Being built, in stages** ([#140](https://github.com/Monkopedia/spanreed/issues/140)). **Built:**
 the launcher up to the `exec` except the waker, the session record and token, the identity rule
 (`SPANREED_AGY_SESSION`), the registry row's `agy` field with the `waker_dead` overlay, peers'
-copies of it, `delivery_verdict`, and stale-record cleanup. **Not built yet:** the plugin and its
-hooks, and the waker with its probe and `--doctor`. Until the waker exists, every session's row
-reads `waker_dead` ("no waker recorded"), so senders are told it will not be woken. An
+copies of it, `delivery_verdict`, stale-record cleanup, and the plugin (`plugins/spanreed-agy/`)
+with its three hooks and the PreInvocation shim, so mail is announced at the next model call.
+**Not built yet:** the waker with its probe and `--doctor`. Until the waker exists, every
+session's row reads `waker_dead` ("no waker recorded"), so senders are told it will not be
+woken. An
 **Antigravity session** is an interactive Antigravity CLI (`agy`) session with a person sitting in
 it, on the bus the way a Claude session is: registered, using the bus's MCP tools, and **woken when
 mail arrives while it is idle**. Claude gets that last property from the inbox Monitor, and `agy`
@@ -668,7 +670,9 @@ person validates them on a Mac (below).
   verified, and on a Mac this test is what catches it.
 - **The shim does not fork to choose its `stat`.** The launcher sets `SPANREED_AGY_STAT=gnu` or
   `bsd` in the environment, which hooks inherit (measured on Linux), and the shim branches on
-  it. Both forms print `<size> <inode>`, the format of `.fast`.
+  it. Both forms print `<size> <inode>`, the first two fields of `.fast`, which also carries
+  the inbox's path, since the shim has no other way to know which inbox is the session's
+  ([the owner's decision on #140](https://github.com/Monkopedia/spanreed/issues/140#issuecomment-7604317260)).
 - **When the record says the lock table is unavailable, the hooks fall back to the
   conversation id** (approved by the owner, [the owner's follow-up on PR #147](https://github.com/Monkopedia/spanreed/pull/147#issuecomment-7603420890)). Only the waker decides
   this, at launch, and it writes `lock_table: unavailable` in the same record write that sets
@@ -707,14 +711,20 @@ forking, the same rule as the Claude plugin's hook. Each hook first finds its se
 hook's parent is the `agy` process (measured). The parent check matters because the variable is
 inherited: a plain `agy` started from a shell inside a launched session would otherwise be taken
 for that session. **A hook that finds no session leaves the bus alone.** In a plain `agy`,
-SessionStart tells the person in one line, as `metadata.user_markdown` with an empty
-`systemMessage`, so the model reads nothing: "spanreed: this session is not on the bus; start it
-with `spanreed agy`" (rule 7).
+SessionStart tells the person in one line, as an injected `errorMessage` (`{"errorMessage":
+{"userMessage": ...}}`), which the TUI shows as a warning line and which is documented not to
+reach the model: "spanreed: this session is not on the bus; start it with `spanreed agy`" (rule
+7; [the owner's decision on #140](https://github.com/Monkopedia/spanreed/issues/140#issuecomment-7604317260)). The documented `metadata.user_markdown` with an empty `systemMessage` was
+the first design, but `agy` 1.5.28 rejects it: the hook's output fails to parse and nothing is
+shown (findings.md, Test 16).
 
 - **SessionStart** records the `conversationId` from its stdin in the session record, subject to
   the conversation rule below. It answers
   with `injectSteps`: one `systemMessage` carrying what Claude's `session-start` injects (the
   agent's id, the bus topology, the policy), worded for `agy`, with a note on what a doorbell is.
+  It also tells the agent not to call the spanreed `register_agent` tool: the launcher already
+  registered the session, and a registration under another pid would take the row away from it
+  (#39).
 - **Stop** records the `conversationId` if it changed, subject to the conversation rule below. A
   resumed conversation (`--conversation`, `-c`, `/resume`) fires no SessionStart (measured), so
   its first turn's Stop is where it becomes known. It also commits or rolls back a pending notice (see "Delivery"), and writes that at once, as PreInvocation's step 4 does. Stop runs once per
@@ -722,7 +732,7 @@ with `spanreed agy`" (rule 7).
 - **PreInvocation** runs before every model call, through a small `sh` shim (G16). It settles the previous notice and injects a
   notice of new mail, which is the only way mail gets delivered (see "Delivery"). It exits early
   only when nothing is pending or past the marker and the inbox has not grown. It costs about
-  0.8 s per turn (see "What this costs").
+  about 2 ms when the shim skips and about 120 ms when it runs Python (see "What this costs").
 - **The MCP server** is `spanreed-mcp` in the plugin's `mcp_config.json`. `agy` starts it once
   per process, at the first prompt, with the plugin directory as its cwd. It does not restart it
   on `/clear`, and its environment carries no conversation id (all measured). So a cwd-derived
@@ -1186,12 +1196,16 @@ What this costs, honestly:
   parent `agy`. `.fast` follows invariant 3's write order exactly, so the shim never skips an
   event that the Python hook would deliver on. **If the inbox does not exist**, `stat` fails and
   the shim `exec`s Python. Python finds no lines, writes `inbox_size_seen` as `null`, and leaves
-  `.fast` empty, so every call runs Python until the inbox exists. How much this saves was not measured.
-- **It rests on `injectSteps` reaching the current call**, at every `invocationNum`. The hooks
-  document says so, but it was not measured (every probe hook returned `{}`). If `agy` rejects
-  the output, it fails open, and the next event's settling rule cannot tell. A rejected notice
-  followed by a further call would be committed undelivered. This is the first item under "Not
-  verified yet (Antigravity)".
+  `.fast` empty, so every call runs Python until the inbox exists. Measured (Test 16): about
+  2 ms per call when the shim skips, against about 120 ms for a Python hook start.
+- **It rests on `injectSteps` reaching the current call**, at every `invocationNum`. Measured
+  (Test 16): a `systemMessage` injected at `invocationNum` 0 and at 1 each reached that same
+  call, and SessionStart's reached the first call. If `agy` rejects the output, it fails open,
+  and the next event's settling rule cannot tell, so a rejected notice followed by a further call
+  would be committed undelivered. A rejection is what an `agy` update that changes the output
+  schema would cause (as `metadata.user_markdown` shows, Test 16).
+- **A notice names at most 20 messages** one by one and counts the rest, so a long backlog does
+  not make every model call's input long. `recv_messages` returns them all.
 
 Why a doorbell:
 
@@ -1377,17 +1391,24 @@ keeps running without the wake, and the bus says so.
 
 ### Not verified yet (Antigravity)
 
-In the order to test them when this is built. The first is what the delivery design rests on.
+In the order to test them. Items marked *measured* were settled by Test 16 (findings.md) and are
+kept here, with the answer, so the list's numbering stays stable.
 
-1. **`injectSteps` reaching the current model call**, from PreInvocation at `invocationNum` 0
-   and later, and from SessionStart. Is the input built after the hook, so the notice is in that
-   same call? When is a `SendAgentMessage` queued mid-turn drained, before or after the hook?
-   Only `{}` was returned in the measurements. If injected steps landed in a later call, or were
-   rejected, the settling rule in "Delivery" could commit a notice the model never saw.
-2. Whether the MCP server inherits `SPANREED_AGY_SESSION` (see "How the session's processes
-   know its id").
+1. *Measured, answered yes for PreInvocation and SessionStart:* **`injectSteps` reaching the
+   current model call**. A codeword injected at `invocationNum` 0 and 1 of one turn was quoted
+   by that turn's final call, and SessionStart's by the first call. Still open: when a
+   `SendAgentMessage` queued mid-turn is drained, before or after the hook.
+2. *Measured, yes:* the MCP server inherits `SPANREED_AGY_SESSION`, and its parent is `agy`.
 3. `runState` while a permission prompt or `ask_question` is waiting (see "Status").
-4. **A cancelled turn, a failed model call, and a retried one.** Does `agy` retry a failed call
+4. *Partly measured:* **Esc during a model call fires no Stop**, and that call's injected
+   `systemMessage` **is kept** in the trajectory (the next turn's model quoted it). So the
+   residual's (a) happens and its (c) did not: a cancelled notice is rolled back by the next
+   turn's `invocationNum` 0 and announced again, a duplicate. No hook input field identifies the
+   turn (the keys are `conversationId`, `rootConversationId`, `invocationNum`,
+   `initialNumSteps`, `executionNum`, `continuationActive`, `cwd`, `modelName`,
+   `lastUserInput`, `transcriptPath`, `artifactDirectoryPath`, `workspacePaths`,
+   `hookEventName`, and Stop's `terminationReason`, `error`, `fullyIdle`). Still open: Ctrl-C,
+   and the rest of this item. **A cancelled turn, a failed model call, and a retried one.** Does `agy` retry a failed call
    (a 429, say) as a new invocation with a higher `invocationNum`? If it does, that number
    would commit a notice whose call failed, unless the retry carries the same injected step. Does Stop fire on Esc or Ctrl-C, and with
    which `terminationReason`? Does a quota error, a 429 or a server error end in Stop with
@@ -1396,7 +1417,9 @@ In the order to test them when this is built. The first is what the delivery des
    tied to it directly instead of by the `invocationNum` 0 boundary (invariant 1)? The test:
    cancel a turn right after PreInvocation, or force a model error, then check whether the next
    call contains the notice; and log every hook's full input, values included, across two turns.
-5. **Hooks for other conversations in the same process, and lock timing.** Do subagent calls
+5. *Partly measured:* on a fresh launch, and after `/clear`, the conversation's presence lock
+   was already held (per `/proc/locks`) at its first SessionStart and PreInvocation. Still open:
+   subagents. **Hooks for other conversations in the same process, and lock timing.** Do subagent calls
    fire the hooks, and with which `conversationId`? Does a subagent hold its own presence lock?
    On a fresh launch, is the new conversation's presence lock already held when its first
    SessionStart and PreInvocation run? The conversation rule ignores any event it cannot place,
@@ -1411,17 +1434,19 @@ In the order to test them when this is built. The first is what the delivery des
    hook always ending before `agy`'s 5 s timeout. The test: a hook that sleeps past 5 s after
    printing, then a check of whether the notice reached the call; and a hook whose record write
    is made to block (a FIFO in place of the temporary file), checking that it exits at 4.5 s.
-7. The hook's real cost per model call, with the shim (G16) and without it.
-8. Whether a plugin installed globally with `agy plugin install` loads its hooks and MCP server
-   the way the workspace plugin measured here did.
+7. *Measured:* the shim's skip path takes about 2 ms; a Python hook start about 120 ms.
+8. *Measured, yes:* a plugin installed with `agy plugin install <dir>` (copied to
+   `~/.gemini/config/plugins/<name>/`, with the shim's execute bit kept) loads its hooks and MCP
+   server. Its MCP tools appear as `spanreed-agy_spanreed/<tool>`, so the spanreed
+   `send_message` does not collide with `agy`'s own.
 9. `/resume` inside the TUI. Only `--conversation` at launch and `/clear` were measured.
 10. Whether the server starts before an untrusted workspace's trust prompt is answered, which
    matters for the doctor's throwaway server.
 11. Mid-turn delivery under `queuedMessages: send-immediately`.
 12. The presence lock while subagents run (the waker holds the ring when it finds more than one
     lock, or none).
-13. `/proc/locks` as the way to read the presence lock on Linux. The lock was measured with
-    `flock -n`, which takes the lock when it is free.
+13. *Measured, yes:* `/proc/locks` shows `agy`'s `FLOCK` on the open conversation's presence
+    lock, under `agy`'s pid.
 14. A Google-account login (OAuth). Only an API key was used (G5).
 15. **Every macOS form in "Linux and macOS" (G13).** The test is to run
     `spanreed agy --doctor`, then `spanreed agy --doctor --pid P` against a launched session,
@@ -1433,7 +1458,7 @@ In the order to test them when this is built. The first is what the delivery des
 does not merge until both pass against a real `agy`:
 
 - **Mid-turn delivery:** mail sent while a turn runs (during a tool call) is announced by the
-  hook at that turn's next model call, and the marker commits.
+  hook at that turn's next model call, and the marker commits. **Passed** (Test 16).
 - **After-last-call delivery:** mail sent after the turn's last model call is delivered by a
   ring once `runState` reads idle, and the turn that ring starts announces it.
 

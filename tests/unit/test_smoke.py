@@ -32,6 +32,8 @@ def test_plugin_version_matches_pyproject() -> None:
         (_REPO_ROOT / "plugins" / "spanreed" / ".claude-plugin" / "plugin.json").read_text()
     )
     assert plugin["version"] == pkg_version
+    agy_plugin = json.loads((_REPO_ROOT / "plugins" / "spanreed-agy" / "plugin.json").read_text())
+    assert agy_plugin["version"] == pkg_version
 
 
 async def test_mcp_server_registers_its_tool_surface() -> None:

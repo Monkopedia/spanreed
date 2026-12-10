@@ -26,7 +26,7 @@ logs/sleeper-ops.jsonl  audit log of every remote sleeper operation this host re
 agy/<pid>.json          one record per `spanreed agy` session (#140; built, without the waker yet)
 agy/<pid>.token         that session's CSRF token; deleted when agy exits
 agy/<pid>.lock          that session's flock; every write to its record is made under it
-agy/<pid>.fast          "<offset> <inode>" from the record's inbox_size_seen, for the shim; empty while a notice is pending
+agy/<pid>.fast          "<offset> <inode> <inbox path>" from the record's inbox_size_seen, for the shim; empty while a notice is pending
 agy/<pid>.log           that session's waker log. Never the token.
 ```
 
@@ -340,8 +340,11 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   It is written only in that same record write. A rollback sets it to `null`, and so does the
   launcher. The Python hook exits early only when `notice_pending` is `null`, `inbox_size_seen`
   is not `null`, and the inbox's current size and inode equal it.
-- `.fast` holds `<offset> <inode>` for the shim, in the format `stat -c '%s %i'` (Linux) and
-  `stat -f '%z %i'` (macOS) both print. Before
+- `.fast` holds `<offset> <inode> <inbox path>` and a newline for the shim. The first two
+  fields are in the format `stat -c '%s %i'` (Linux) and `stat -f '%z %i'` (macOS) both print.
+  The path is the session's inbox, absolute and last, so it may contain spaces; it is there
+  because the shim has no other way to know which inbox to `stat` (owner, #140 comment
+  7604317260). It is written atomically (temporary file, then rename). Before
   any record write that sets `notice_pending` or sets `inbox_size_seen` to `null`, `.fast` is
   emptied. It is written only after a record write that leaves `notice_pending` `null` and
   `inbox_size_seen` set. A crash between those two writes leaves an older, smaller value, which
@@ -374,10 +377,12 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
 so they are not restated here. The doorbell text is for the model to read, and nothing parses
 it.
 
-**Hooks.** The plugin's `hooks.json` runs `spanreed agy-hook session-start|stop` and, for
+**Hooks** (built, #140 stage 2). The plugin's `hooks.json` runs `spanreed agy-hook session-start|stop` and, for
 PreInvocation, a POSIX `sh` shim that reads `agy/<pid>.fast` and either prints `{}` or `exec`s
 `spanreed agy-hook pre-invocation` (G16). Each is a single simple command. Each reads `agy`'s hook JSON on stdin and writes `{}` or
-`{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}` to stdout. `agy` parses that
+`{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}` to stdout. A SessionStart
+that finds no session writes `{"injectSteps": [{"errorMessage": {"userMessage": "..."}}]}`
+instead, a line for the person that the model does not read. `agy` parses that
 output strictly (protojson), so no other key may appear.
 
 ## MCP tool surface
@@ -643,7 +648,7 @@ The `spanreed` CLI wraps the same operations for shell/script use and is what th
 | `spanreed sleeper remote-access show\|on\|off` | *Built (#86).* One switch per machine, off by default: while on, every conjoined peer may manage this host's sleepers, which lets it **run commands as this user**: roughly the access ssh gives, but in both directions, and transitive, since conjoining with someone trusts their entire bus and network (see `architecture.md`, "What turning it on grants"). `on` refuses unless stdin is a TTY and this host's label is typed back, a guard against accidents, not against agents, since any process running as the user can write the `config.json` key itself. It records `PATH` for remote creates. Read per request |
 | `spanreed agy [--name N] [-- AGY_ARGS...]` | *Built without the waker (#140, stage 1): it does everything below except fork the waker, so no session is woken yet and every row reads `waker_dead`.* Run an interactive Antigravity CLI session on the bus. It checks `agy --version` against the tested list (an untested version gets a warning, never a refusal), registers `agent-<N>` (`--name` defaults to `agy-<basename of cwd>`; refused while a live row holds the id under another pid), writes a token and a session record under `agy/`, double-forks the waker, and `exec`s `agy` with `ANTIGRAVITY_SERVER_CSRF_TOKEN` and `SPANREED_AGY_SESSION` set. Arguments after `--` go to `agy` verbatim. The waker rings the session with a doorbell when mail arrives. See `architecture.md`, "Antigravity sessions" |
 | `spanreed agy --doctor [--pid P]` | *Designed, not built.* Run the version check, the plugin check and the behavioural probe against a throwaway `agy` started with no prompt (no model call), or against running session `P`. Also runs the platform checks `ports`, `lock_table`, `liveness`, `hook_start` and `stat` (architecture.md, "Linux and macOS"), the validation path on macOS. Prints each check by name with pass or fail and what it means |
-| `spanreed agy-hook session-start\|stop\|pre-invocation` | *Designed, not built.* Plumbing for the spanreed plugin's `agy` hooks. Not for people |
+| `spanreed agy-hook session-start\|stop\|pre-invocation` | *Built (#140, stage 2).* Plumbing for the spanreed plugin's `agy` hooks. Not for people |
 | `spanreed conjoin HOST` | Bridge this bus to a peer's over a persistent SSH pipe (`--serve` is the remote plumbing end) |
 
 ## Cross-host bridge wire-format

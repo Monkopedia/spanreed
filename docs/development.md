@@ -52,12 +52,14 @@ GitHub Actions runs `ruff format --check`, `ruff check`, `pyright`, and `pytest`
 
 ## Releasing
 
-There are **two** version numbers and they move in lockstep:
+There are **three** version numbers and they move in lockstep:
 
 1. `pyproject.toml` `project.version` — the `spanreed-bus` PyPI package (the MCP
    server + CLI code).
 2. `plugins/spanreed/.claude-plugin/plugin.json` `version` — the Claude Code
    plugin (hooks, monitor, `.mcp.json`).
+3. `plugins/spanreed-agy/plugin.json` `version` — the Antigravity CLI plugin
+   (#140). `agy plugin validate --strict` requires one.
 
 Claude Code's `/plugin update` compares **plugin.json's** version, not the
 package's. If only the package version moves, every other machine sees the same
