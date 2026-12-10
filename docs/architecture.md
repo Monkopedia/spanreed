@@ -1831,7 +1831,12 @@ rather than reading the field. An adopted record keeps its old id under a readab
   every answer is unchanged.
 - **`create` refuses an id that any record holds**, whatever that record's name. Two
   names can now map to one id: a later `create --name eac78acd` would otherwise mint
-  `agent-eac78acd` a second time.
+  `agent-eac78acd` a second time. The sleeper lock is per name, so two creates under
+  different names for one id take different locks and could both pass a check made
+  under it. So the check is **repeated under the registry lock**, which every create
+  takes, beside a plain create's existing re-check for a live holder: if another record
+  now holds the id, `create` deletes its own record and refuses. At worst both creates
+  refuse, which is safe.
 - **The woken session must speak as the record's id.** The runner sets
   `SPANREED_AGENT_NAME=<name>`, and the identity rules then mint `agent-<name>`. For an
   adopted record that would be `agent-hauler`, a different agent with an empty inbox.
@@ -1841,23 +1846,23 @@ rather than reading the field. An adopted record keeps its old id under a readab
   behaves exactly as today. **Two functions mint an id from `SPANREED_AGENT_NAME`, and
   both must read `SPANREED_AGENT_ID` first** (read from the code):
   - `identity.derive_agent_identity` (`identity.py:35`). Reached by the SessionStart
-    hook (`_cmd_session_start`, `cli.py:847`), by every MCP tool that asks who it is
+    hook (`_cmd_session_start`), by every MCP tool that asks who it is
     (`mcp_server.py:274`, `291`, `311`, `363`), by `register`'s default
-    (`cli.py:145`), and by `_ensure_registered` for the name (`cli.py:584`).
+    (`_cmd_register`), and by `_ensure_registered` for the name (all three in `cli.py`).
   - `identity.session_agent_identity` (`identity.py:84`). It returns on
     `SPANREED_AGENT_NAME` itself (precedence 1) before it ever calls
     `derive_agent_identity`, so fixing only the first function leaves this one minting
-    `agent-hauler`. It is the CLI's path, through `_self_identity` (`cli.py:75`): the
-    inbox Monitor `inbox-watch` (`cli.py:416`), `send`'s default sender
-    (`cli.py:365`), `agent-id`, and the other self-addressed commands (`cli.py:592`,
-    `614`, `640`). A miss here would point the woken sleeper's Monitor at the wrong
+    `agent-hauler`. It is the CLI's path, through `_self_identity` (`cli.py`): the
+    inbox Monitor (`_cmd_inbox_watch`), `send`'s default sender (`_cmd_send`),
+    `agent-id`, and the other self-addressed commands (`_cmd_name`, `_cmd_focus`,
+    `_cmd_status`). A miss here would point the woken sleeper's Monitor at the wrong
     inbox.
 
   The implementation PR should route both through one helper and test each entry point
   above in a woken adopted sleeper. Three readers use `SPANREED_AGENT_NAME` as the
   **record key**, not as an id, and stay as they are: `request_sleep`
-  (`mcp_server.py:330`), the Monitor's replay (`cli.py:445`) and the turn hooks'
-  `_activity` (`cli.py:1065`).
+  (`mcp_server.py:330`), the Monitor's replay (`_replay_sleeper_inbox` in `cli.py`)
+  and the turn hooks' `_activity` (`_sleeper_activity` in `cli.py`).
 
 #### The handover
 
@@ -1891,7 +1896,10 @@ and has nothing to undo, so it needs no freeze, abort path or recovery.
    uses. Only lines at or before `S` can ever be treated as history ("Where
    `read_through` starts").
 2. **Commit, still under the lock.** Compute `read_through` against the transcript and
-   `S`. The session has exited, so the transcript is complete. Write the record `asleep`
+   `S`. The session has exited, so the transcript is complete. (That a session sharing
+   the id cannot still be mid-exit, past checks (a) to (c) but still writing its
+   transcript, rests on Claude Code's exit order, which is not verified; see "Not
+   verified yet (adoption)".) Write the record `asleep`
    at generation 0, with `adopted`. Then, as a plain create does, replace the id's row
    with the sleeper row under the registry lock ("The registry row, and what stays put").
    Release the lock.
@@ -2101,6 +2109,12 @@ Nothing here has been built or run. To measure in the implementation PR:
 - **Resume with a different `--permission-mode`** from the one the conversation last
   ran with. Test 6 passed the same mode again.
 - **Whether `--resume <id>` needs the original cwd.** The `cwd` check assumes it does.
+- **The order of Claude Code's exit**: when it removes its `sessions/<pid>.json`, ends
+  its Monitors and writes its transcript's last records, relative to the process
+  ending. The row check sees an exiting pid as alive, but the row holds only the latest
+  pid. A second session sharing the id (two sessions in one cwd) that has already
+  dropped its `tail` and its session file while still writing its transcript would pass
+  checks (a) to (c), and step 2 would read a transcript that is not yet complete.
 - **Whether Claude Code ends its Monitors' `tail` when it exits.** If a `tail` outlives
   its session, check (a) refuses every adoption of that id until it is killed (safe,
   but in the way).
