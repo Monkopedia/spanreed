@@ -1069,16 +1069,20 @@ remote sleeper without it.
 
 ### Managing a peer's sleepers over `conjoin` (#86)
 
-**Status: partly built; nothing reaches a peer yet.** Stage 1 built the target's
+**Status: partly built; no command sends a request yet.** Stage 1 built the target's
 side, tested without a second machine: `spanreed sleeper remote-access`, the
 operations shared with the local commands (`sleeper_ops.py`), and the handling of a
 `sleeper-op` frame on the target, with its validation, expiry, idempotency record
-and audit log (`sleeper_remote.py`). The bridge does not carry the frames yet, so no
-request can arrive: that, `features` in `hello`, and the requester's spool and
-`--host` commands are later stages. Facts below that come from reading the code say
+and audit log (`sleeper_remote.py`). Stage 2 built the bridge's part, tested over
+in-process pipes: `features` in `hello` and both lists on the peer record, the
+target's reader, worker thread and result (with the registry frame ahead of a
+create's or retire's), the requester's side of the spool (sending, resending on
+attach, expiry, reply files and cleanup; `sleeper_spool.py`), and the start-up
+prune. Nothing writes a request into the spool yet: the `--host` commands, which
+do, are stage 3. Facts below that come from reading the code say
 so; everything that needs a measurement is under "Not verified yet (remote
-management)". The question of default-on, and the calls stage 1 had to make where
-this section is silent, are in
+management)". The question of default-on, and the calls stages 1 and 2 had to make
+where this section is silent, are in
 [open-questions.md](open-questions.md#remote-sleeper-management-86-being-built).
 R9 and R10, which this design raised, are decided (decision 8).
 
@@ -1190,7 +1194,8 @@ spanreed sleeper retire --host PEER X [--timeout S]
 - `--host` naming this host is refused ("that is this machine; drop `--host`").
 - **Exit codes:** `0` the operation ran and succeeded; `1` it ran on the target and
   failed, exactly as the same command would locally (a held name, a refused
-  `claude` flag, no such sleeper), or was `interrupted`; `2` nothing was run
+  `claude` flag, no such sleeper), was `interrupted`, or hit a fault on the
+  target (the text names it, and says whether it ran); `2` nothing was run
   (no bridge to `PEER`, a bridge or peer too old, a bad argument caught here or
   answered `invalid` or `expired` there, a timeout before sending); `3` it was sent
   and no answer came in time, so **the outcome is unknown**; `4` the target refused
@@ -1243,6 +1248,9 @@ sending resolvable after the fact:
    outbound inboxes. For each `.json` whose `expires_at` has not passed, it
    **renames it to `.sent` first**, then sends the `sleeper-op` frame. Only one
    process wins a rename, so two bridges to the same peer can't both send it.
+   It sends nothing to a peer whose `hello` did not list `sleeper-ops` (see
+   "Version skew"): such a request is held, noted once on the peer record, and
+   expires unsent, and a `.sent` one is not resent to it on attach.
 4. The bridge's reader thread receives `sleeper-op-result`, checks that
    `<request_id>.sent` exists, and writes `<request_id>.reply.json`. A result for
    an id it has no `.sent` file for is noted on the peer record and dropped.
@@ -1319,7 +1327,10 @@ down under its own operation. Instead:
 
 1. The reader validates the frame (below), checks the switch, checks expiry,
    writes the **idempotency record**, logs `received`, and queues the request for
-   a **worker thread** owned by this bridge process.
+   a **worker thread** owned by this bridge process. A fault in any of this (the
+   record or the log failing to read or write) is answered `failed` on the spot,
+   like one in the worker (step 3, and "When things break"); the request is not
+   queued.
 2. The worker runs operations **one at a time, in arrival order** (R6, decision 6).
    A second operation that arrives while one is running **waits** in the queue
    behind it. When the worker takes a request off the queue, it checks
@@ -1332,7 +1343,9 @@ down under its own operation. Instead:
    "print it", so the remote path cannot drift from the local one, and moving into
    the "run" half every check argparse makes today.
 3. The worker stores the result in the idempotency record, logs `done`, and hands
-   the result to the main thread, which sends it. After a `create` or `retire`, the
+   the result to the main thread, which sends it. A fault while it does any of this
+   (the record or the log failing to read or write, say a full disk) is answered
+   `failed` with the exception text, never left unanswered; see "When things break". After a `create` or `retire`, the
    main thread sends a fresh `registry` frame **before** the result. Frames arrive
    in order on one pipe, so by the time the requester's CLI returns, the new
    sleeper is already mirrored there (or the retired one already gone), and `send
@@ -1495,7 +1508,12 @@ expired-on-arrival request writes one line.
 
 - `event`: `received`, `done`, `refused`, `invalid`, `expired` (not run because its
   `expires_at` had passed, on arrival or while queued), `duplicate` (answered from
-  the idempotency record without running again), `interrupted`.
+  the idempotency record without running again), `interrupted`, `fault` (a fault
+  on the target while receiving or running it, answered `failed`; it carries
+  `error`, the exception text, and `record`: `done`, why the record could not be
+  updated, the live bridge that holds it, or `none` for an invalid request, whose
+  answer is kept in memory). A fault on receipt can leave
+  `fault` as the request's only line, with no `received` before it.
 - `peer` is the host label the peer gave in `hello`. It is self-asserted and
   identifies nothing; it is logged so a person can tell links apart.
 - `args` is logged **in full**, including every `claude_args` value, since those
@@ -1543,7 +1561,14 @@ absent optional field reads as `null`, not as empty. Each bridge also records
 its **own** list as `bridge_features`, because the requester has a second skew to
 catch: the CLI may be newer than the `conjoin` process already running on its own
 host, which would never read the spool. Step 1 of the spool checks both, and says
-which machine to upgrade or which `conjoin` to restart:
+which machine to upgrade or which `conjoin` to restart. The bridge checks
+`peer_features` again before it sends: a request written while the link was
+attached to a newer peer can be drained after a reconnect to an older one, which
+would drop it without a word. So a bridge sends no `sleeper-op` to a peer that did
+not list `sleeper-ops`; it holds the request and notes it on the peer record. One
+never sent expires unsent, so its CLI reports "nothing was sent" (exit 2); one
+already sent over an earlier link is not resent, and its CLI reports "outcome
+unknown" (exit 3). The CLI's refusal:
 
 ```
 spanreed sleeper wake --host adolin X: adolin's bridge does not support remote sleeper
@@ -1586,7 +1611,9 @@ create-only, as a backstop. The worker runs a request only if its record is
 holds it.
 
 On a `sleeper-op` whose record already exists, the record decides, whatever the
-frame's `expires_at` says:
+frame's `expires_at` says (except while this bridge process holds a `failed`
+answer it could not store in the record; that answer decides; see "When things
+break"):
 - **`done`**: send the stored result again; log `duplicate`. Nothing runs.
 - **`queued` or `running` in a live process** (this one, or an earlier bridge process for the
   same peer that hasn't exited yet): send nothing now. This bridge watches the
@@ -1630,6 +1657,41 @@ fail with "name already held" and report a failure for something that worked.
 - **The target sleeper is awake and mid-turn.** `retire` asks it to sleep and waits
   up to 60 s on the target, as locally, then fails with the local message. The
   requester's 90 s default covers that wait.
+- **A fault on the target while handling a request** (decided by the owner
+  2026-12-10, #132, for any fault, receiving the request or running it): the
+  record or the audit log fails to read or write, for example `OSError: [Errno
+  28] No space left on device`, in the reader (looking the record up, writing
+  it, or logging `received`, `refused`, `invalid` or `expired`) or in the
+  worker. The request is answered
+  `outcome: "failed"`, exit 1, with the exception text, and whether it ran: "It
+  was not run" if it had no record or its record was still `queued`, "It was
+  started, so its effect may be partial" if `running`, "Whether it ran is not
+  known" if the record could not be read. Its record is then stored `done` with
+  that answer if it can be written (created, if there was none), so a resend
+  gets the same `failed` from the record. A fault on the `invalid` line is the
+  exception: an invalid request keeps no record, and a resend is judged
+  invalid before any record is looked up, so that `failed` answer is kept in
+  memory only (below), and after a restart a resend is answered `invalid`
+  again. Two records keep their own answer, as
+  for any resend. One already `done` when the fault hit (the fault was in its
+  audit line) keeps its stored result, and that is the answer, since every
+  resend gets it too. One `queued` or `running` in another live bridge process
+  (a resend here hit the fault, say reading it) is left to that process, which
+  answers it, and this bridge watches it as for any such resend; a `failed`
+  stored over it would disagree with the answer that process then writes. The
+  fault is put on the peer record's note, with whether the record could be
+  updated, and logged as a `fault` line if the log can be written. It is never
+  treated as "another process holds it": that would leave the request waiting
+  for an answer nothing writes, with no trace (#55; CLAUDE.md rule 7). If the
+  record could **not** be updated (owner, 2026-12-10, #132), the bridge process
+  keeps the `failed` answer **in memory** and gives it to every resend it
+  receives while it lives, ahead of the record, which still says `queued` or
+  `running` or cannot be read. After the process exits the memory is gone and
+  the record's own rules apply: `running` in a dead process is answered
+  `interrupted`; `queued` in a dead process is re-queued, or `expired`; no
+  record is a new request. The reader's catch-all for a frame it could not
+  handle names a fault on this host, not a version skew, for a sleeper frame;
+  with the above it is reached only by a defect.
 - **Duplicated on reconnect.** Covered by the idempotency record above.
 - **The requesting CLI is killed** before its timeout. Its `.json` or `.sent` file
   stays, but the bridge sends it only until `expires_at` and then renames it
@@ -1689,7 +1751,8 @@ grants").
 
 #### Not verified yet (remote management)
 
-Nothing here has been built or run. To measure in the implementation PR:
+None of this has been run between real hosts; it is tested over in-process pipes
+only. To measure before the `--host` commands ship:
 - **The `PATH` a remote create sees** on each end: what the serve end's ssh-launched
   environment holds on kaladin, adolin and the Mac, and whether the `PATH` recorded
   by `remote-access on` finds `claude` from there.

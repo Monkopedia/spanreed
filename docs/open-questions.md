@@ -163,6 +163,57 @@ Still open:
   - *A request re-queued from a dead bridge process writes no audit line of its own.* Its
     `received` line came from the dead process, and its outcome line names the bridge that ran
     it. Recommendation: keep; add a `requeued` event if a log ever proves hard to follow.
+- **Calls stage 2 had to make where the design is silent** (#86 stage 2, the bridge's frames).
+  Built as recommended, the same way as stage 1's; each is the owner's to change.
+  - *A spooled request for a peer that did not advertise `sleeper-ops`.* The design put the
+    feature check in the CLI only (spool step 1), and said the bridge sends every unexpired
+    `.json`; spool step 3 and "Version skew" in `architecture.md` now carry the hold below. A request can still meet a peer without the feature: one written while the link was
+    attached to a newer peer and drained after a reconnect to an older one. Recommendation,
+    built: the bridge holds it, notes it once on the peer record, and lets it expire unsent, so
+    the CLI reports "nothing was sent" (exit 2) instead of waiting out its timeout for an answer
+    an older peer will never send (exit 3). `.sent` requests are not resent to such a peer either;
+    their CLI reports "outcome unknown" (exit 3), and the note says they were already sent.
+  - *The request file's contents.* The design says the CLI stamps `created_at` and `expires_at`
+    and writes the file, not what else is in it. Recommendation, built and specified in
+    `protocol.md`: the frame's fields plus `created_at`. A file the bridge cannot judge the
+    expiry of is renamed `.abandoned` unsent and noted.
+  - *A `features` value that is not a list of strings.* Recommendation, built: read as `null`
+    (the peer cannot be shown to carry anything) and noted.
+  - *What a request waiting on another live process gets if that process dies.* The design says
+    this bridge "watches the record and sends the result when it turns `done`". A holder that dies
+    leaves the record `running` and the watch never ends; the requester's CLI reports "outcome
+    unknown" (exit 3) and the next resend, after a reconnect, is answered `interrupted`.
+    Recommendation, built: keep it; re-deciding on each poll would also turn it into
+    `interrupted` sooner.
+  - *The worker across a reconnect.* The design gives the worker to "this bridge process". Built
+    that way: under `conjoin` one worker outlives each link, so a queued request still runs after
+    a drop and its resend is answered from its record. At exit the process starts nothing more
+    and waits for the operation in flight up to `RETIRE_WAIT_S` plus a 30 s margin, a number the
+    design leaves open ("plus a margin").
+  - *A fault inside `Target.run`* (resolved by the owner 2026-12-10, #132): it is answered
+    `failed` with the exception text, its record is stored `done` with that answer if it can be
+    written, and the fault goes on the peer record's note. Before, the worker read it as
+    "another process holds it", so the request sat `running` unanswered and unnoted and every
+    resend waited on it. Design in `architecture.md`, "When things break".
+  - *A fault while receiving a request* (resolved by the owner 2026-12-10, #132, extending the
+    one above): "*any* fault on the target, whether while receiving a request or while running
+    it, answers `failed` with the exception text. It is noted on the peer record, and resends
+    get the same answer." Before (review 6284605137), a `received` line that failed after the
+    record was written `queued` left it with no worker and every resend waiting on it, and
+    other faults on receipt went unanswered under a note blaming a version skew. Built: as for
+    a fault in the worker. A record another live bridge process holds is left to it, as the
+    existing rules say for any resend.
+  - *What a resend gets after a fault whose record could not be updated* (resolved by the owner
+    2026-12-10, #132): "if the request record can't be written, the bridge keeps the `failed`
+    answer in memory and gives it to resends for as long as it is alive. After a restart, the
+    existing rules apply." Before, the record still said `queued` or `running` in the live
+    process (or could not be read), so a resend waited on an answer nothing would write. After
+    a restart, `running` is answered `interrupted` and `queued` is re-queued, so a request whose
+    `failed` answer was lost can still run once then; that is the existing rule, kept. Design in
+    `architecture.md`, "When things break".
+  - *Which answers get the registry frame ahead of them.* Every answer to a `create` or `retire`,
+    whatever its outcome, including one answered from its record. An extra registry frame is
+    harmless; deciding by outcome would add a case.
 - **Default-on after a few releases?** Deferred by the owner on 2026-11-25: "that sounds fine for
   now, maybe after a few releases we turn it on by default". Revisit once remote management has
   shipped and been used. Turning it on by default would also turn on what "What turning it on
