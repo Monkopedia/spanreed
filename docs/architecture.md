@@ -1202,7 +1202,8 @@ spanreed sleeper retire --host PEER X [--timeout S]
 - `--host` naming this host is refused ("that is this machine; drop `--host`").
   "This host" is `socket.gethostname()`. `PEER` must also pass the check a `hello`
   label passes (it becomes a directory name), and `--timeout` must be more than 0;
-  either failing is exit 2, before anything is written. `--timeout`
+  either failing is exit 2, before anything is written. The hostname comparison
+  is exact, so a differently cased `--host` falls through to "no bridge". `--timeout`
   without `--host` prints a warning on stderr that it applies only with `--host`, and
   the local command runs (owner, 2026-12-10, PR #154).
 - `--permission-mode` is still checked here against the static `PERMISSION_MODES`
@@ -1210,7 +1211,9 @@ spanreed sleeper retire --host PEER X [--timeout S]
 - The target's `stdout` goes to this host's stdout and its `stderr` to stderr, each
   line prefixed. `list --host --json` prints the target's `records` only when the
   answer is `ok`; otherwise nothing goes to stdout, the target's text goes to
-  stderr, prefixed, and the exit is the mapped code (owner, 2026-12-10).
+  stderr, prefixed, and the exit is the mapped code (owner, 2026-12-10). Under
+  `--json`, stdout carries nothing else in any case, an unreadable reply included,
+  and the target's `stderr` goes to stderr even on `ok`.
 - **A reply this host cannot read** (an `outcome` it does not know, perhaps from a
   newer target, or `stdout`, `stderr` or `exit` missing or of the wrong type, or a
   reply file that is not a JSON object): it prints whatever text the reply has,
@@ -1219,7 +1222,9 @@ spanreed sleeper retire --host PEER X [--timeout S]
 - `requested_by` is `"<user> on <hostname>"`, plus the agent id in parentheses only
   when it is **anchored**: by `SPANREED_AGENT_NAME`, or by a registry row matching
   `$CLAUDE_PID`. An id derived from the cwd is left out, since a person at a
-  terminal would be named by wherever they stood (owner, 2026-12-10).
+  terminal would be named by wherever they stood (owner, 2026-12-10). A
+  `SPANREED_AGENT_NAME` that makes no legal agent id is refused, exit 2, before
+  anything is written.
 - **Ctrl-C while waiting** leaves the request in the spool, as "Every request
   expires" describes: it prints "request X left in the spool; it expires at T",
   with no traceback, and exits 3 (owner, 2026-12-10).

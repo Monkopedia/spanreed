@@ -107,8 +107,8 @@ def requested_by() -> str:
     return f"{who} ({agent_id})" if agent_id else who
 
 
-def _check(request: Request, store: StateStore) -> float:
-    """Spool step 1, and the arguments checked here. Returns the timeout."""
+def _check(request: Request, store: StateStore) -> tuple[float, str]:
+    """Spool step 1, and the arguments checked here. Returns the timeout and ``requested_by``."""
     peer = request.peer
     if not is_valid_host(peer):
         raise _Refuse(
@@ -159,7 +159,11 @@ def _check(request: Request, store: StateStore) -> float:
             f"{peer}'s bridge does not support remote sleeper management (its spanreed "
             f"predates it). Upgrade spanreed on {peer} and restart its end of `conjoin`."
         )
-    return timeout
+    try:
+        who = requested_by()
+    except ValueError as exc:  # SPANREED_AGENT_NAME that makes no legal agent id
+        raise _Refuse(f"SPANREED_AGENT_NAME does not name a legal agent: {exc}.") from None
+    return timeout, who
 
 
 def _stamp(at: datetime) -> str:
@@ -170,7 +174,7 @@ def _spool_dir(store: StateStore, peer: str) -> Path:
     return store.root / "sleeper-ops" / "out" / peer
 
 
-def _write(store: StateStore, request: Request, timeout: float) -> tuple[str, datetime]:
+def _write(store: StateStore, request: Request, timeout: float, who: str) -> tuple[str, datetime]:
     """Spool step 2: mint the id, stamp the deadline, write ``<id>.json``."""
     request_id = uuid.uuid4().hex
     created_at = datetime.now(UTC)
@@ -183,7 +187,7 @@ def _write(store: StateStore, request: Request, timeout: float) -> tuple[str, da
         "expires_at": _stamp(expires_at),
         "op": request.op,
         "args": request.args,
-        "requested_by": requested_by(),
+        "requested_by": who,
     }
     tmp = spool / f"{request_id}.{os.getpid()}.tmp"
     write_private_text(tmp, json.dumps(body))
@@ -259,11 +263,11 @@ def send(request: Request, store: StateStore | None = None) -> Answer:
     """Check, write and wait. On anything but a reply, the message is printed here."""
     store = store or StateStore()
     try:
-        timeout = _check(request, store)
+        timeout, who = _check(request, store)
     except _Refuse as exc:
         _err(f"{request.label}: {exc} Nothing was sent.")
         return Answer(EXIT_NOT_RUN)
-    request_id, expires_at = _write(store, request, timeout)
+    request_id, expires_at = _write(store, request, timeout, who)
     try:
         return _wait(store, request, request_id, expires_at)
     except KeyboardInterrupt:
@@ -298,9 +302,13 @@ def _readable(reply: dict[str, Any]) -> str | None:
     return None
 
 
-def _unreadable(request: Request, reply: dict[str, Any], why: str) -> int:
-    """Print what text the reply has, and why it can't be read. Never 0 (owner, 2026-12-10)."""
-    _prefixed(request.peer, reply.get("stdout"), _out)
+def _unreadable(request: Request, reply: dict[str, Any], why: str, *, as_json: bool = False) -> int:
+    """Print what text the reply has, and why it can't be read. Never 0 (owner, 2026-12-10).
+
+    Under ``--json`` nothing goes to stdout, which carries only the records of
+    an ``ok`` answer (owner, 2026-12-10).
+    """
+    _prefixed(request.peer, reply.get("stdout"), _err if as_json else _out)
     _prefixed(request.peer, reply.get("stderr"), _err)
     exit_code = reply.get("exit")
     known = isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0
@@ -344,7 +352,7 @@ def report(request: Request, answer: Answer, *, as_json: bool = False) -> int:
     ):
         why = "no readable records"
     if why is not None:
-        return _unreadable(request, reply, why)
+        return _unreadable(request, reply, why, as_json=as_json)
     code = OUTCOME_EXIT[reply["outcome"]]
     if as_json:
         if code == EXIT_OK:
@@ -352,7 +360,7 @@ def report(request: Request, answer: Answer, *, as_json: bool = False) -> int:
             print()
         else:
             _prefixed(request.peer, reply["stdout"], _err)
-            _prefixed(request.peer, reply["stderr"], _err)
+        _prefixed(request.peer, reply["stderr"], _err)  # on `ok` too: never dropped
         return code
     _prefixed(request.peer, reply["stdout"], _out)
     _prefixed(request.peer, reply["stderr"], _err)

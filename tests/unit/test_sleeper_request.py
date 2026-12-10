@@ -213,6 +213,19 @@ class TestRefusedBeforeSending:
         assert "no sleepers" in out  # the local list ran
         assert spool_files(store) == []
 
+    def test_an_illegal_agent_name_override_is_a_clean_refusal(
+        self,
+        attached: StateStore,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("SPANREED_AGENT_NAME", "a@b")
+        assert main(["sleeper", "wake", "--host", PEER, "X"]) == 2
+        err = capsys.readouterr().err
+        assert "SPANREED_AGENT_NAME does not name a legal agent" in err
+        assert "Traceback" not in err and "Nothing was sent." in err
+        assert spool_files(attached) == []
+
     def test_no_bridge_ever(self, store: StateStore, capsys: pytest.CaptureFixture[str]) -> None:
         assert main(["sleeper", "wake", "--host", PEER, "X"]) == 2
         err = capsys.readouterr().err
@@ -324,7 +337,7 @@ class TestTheRequestFile:
         expires = datetime.fromisoformat(seen[0]["expires_at"])
         assert expires - created == timedelta(seconds=0.3)
         request = Request(peer=PEER, op=op, args={"name": "X"}, timeout=None)
-        assert sleeper_request._check(request, attached) == seconds  # pyright: ignore[reportPrivateUsage]
+        assert sleeper_request._check(request, attached)[0] == seconds  # pyright: ignore[reportPrivateUsage]
 
     def test_the_file_is_owner_only_and_carries_the_frame_fields(
         self, attached: StateStore
@@ -382,9 +395,12 @@ class TestTheAnswer:
         self, attached: StateStore, capsys: pytest.CaptureFixture[str]
     ) -> None:
         records = [{"name": "nap", "state": "asleep"}]
-        with FakeBridge(attached, result("ok", stdout="text", records=records)):
+        answer = result("ok", stdout="text", stderr="a warning", records=records)
+        with FakeBridge(attached, answer):
             assert main(["sleeper", "list", "--host", PEER, "--json"]) == 0
-        assert json.loads(capsys.readouterr().out) == records
+        out, err = capsys.readouterr()
+        assert json.loads(out) == records
+        assert err == f"[{PEER}] a warning\n"  # the target's stderr is never dropped
 
     def test_list_json_not_ok_prints_nothing_on_stdout(
         self, attached: StateStore, capsys: pytest.CaptureFixture[str]
@@ -430,10 +446,33 @@ class TestAnUnreadableReply:
     def test_list_json_ok_without_records(
         self, attached: StateStore, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        with FakeBridge(attached, result("ok")):
+        with FakeBridge(attached, result("ok", stdout="nap  ASLEEP")):
             assert main(["sleeper", "list", "--host", PEER, "--json"]) == 3
         out, err = capsys.readouterr()
         assert out == "" and "no readable records" in err
+        assert f"[{PEER}] nap  ASLEEP" in err
+
+    @pytest.mark.parametrize(
+        ("answer", "code"),
+        [
+            (result("weird", exit_code=1, stdout="hello"), 1),
+            (result("failed", stdout="x", stderr=None), 1),
+            (result("ok", exit_code=None, exit=None, stdout="x", stderr=None), 3),
+        ],
+    )
+    def test_list_json_unreadable_keeps_stdout_empty(
+        self,
+        attached: StateStore,
+        capsys: pytest.CaptureFixture[str],
+        answer: Callable[..., Any],
+        code: int,
+    ) -> None:
+        """Owner answer 4: under --json, stdout carries only an ``ok`` answer's records."""
+        with FakeBridge(attached, answer):
+            assert main(["sleeper", "list", "--host", PEER, "--json"]) == code
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert f"[{PEER}] " in err
 
     def test_a_reply_file_that_is_not_json(
         self, attached: StateStore, capsys: pytest.CaptureFixture[str]
