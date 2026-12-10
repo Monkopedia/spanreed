@@ -619,9 +619,9 @@ it would mean overriding the user's `--log-file`.
 ### Linux and macOS
 
 macOS is in v1 (G13, decided by the owner). Five mechanisms read `/proc` or use GNU `stat` on
-Linux. Each has a macOS form, **designed from documented macOS behaviour (`lsof`, `ps`, BSD
-`stat`, `sysctl`) and not measured**: the Mac in the fleet is a work machine that cannot run
-anything before release. So every macOS form **fails safe**. When one cannot give an answer, the
+Linux. Each has a macOS form, **designed from documented macOS behaviour (`lsof`, BSD `stat`,
+`sysctl`) and not measured**: the Mac in the fleet is a work machine that cannot run anything
+before release ([the owner's follow-up on PR #147](https://github.com/Monkopedia/spanreed/pull/147#issuecomment-7603420890)). So every macOS form **fails safe**. When one cannot give an answer, the
 result is wake `off` or a not-live state, with the failed check named, and never `on`. Mail is
 never lost: the hook still delivers it at the next turn. `spanreed agy --doctor` is how a
 person validates them on a Mac (below).
@@ -629,29 +629,63 @@ person validates them on a Mac (below).
 | Check (as `--doctor` names it) | Linux (measured unless noted) | macOS (designed, not measured) | If it cannot answer |
 |---|---|---|---|
 | `ports` | `/proc/<pid>/fd` socket inodes against `/proc/<pid>/net/tcp`, `tcp6` | `lsof -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn`, keeping `127.0.0.1` and `[::1]` | no port: wake `off`, "port lookup failed: <reason>" |
-| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (not measured) | `lsof -F pfl <lock file>`, the `l` (lock) field for `agy`'s pid | wake `off`, "presence lock unreadable: <reason>"; the hooks fall back (below) |
-| `liveness` (alive, zombie, start time) | `kill(pid, 0)`; `/proc/<pid>/stat` state and field 22 | `kill(pid, 0)`; `ps -o stat=,lstart= -p <pid>`: a state starting with `Z` is a zombie, `lstart` is the start time (1 s) | the waker counts as dead: `waker_dead`, "waker liveness unreadable" |
-| `hook_start` (the hook's own start time, for its deadline) | `/proc/self/stat` field 22 | `sysctl` `kern.proc.pid.<pid>` through `ctypes` (`p_starttime`) | the deadline is 2.5 s from Python's start instead of 3 s from the process's |
+| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (not measured) | `lsof -F pfl <lock file>`, the `l` (lock) field for `agy`'s pid | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later, a single failed read: the event is ignored, or the ring held back |
+| `liveness` (alive, zombie, start time) | `kill(pid, 0)`; `/proc/<pid>/stat` state and field 22 (clock ticks since boot) | `kill(pid, 0)`; `sysctl` `kern.proc.pid.<pid>` through `ctypes`: `p_stat` (`SZOMB` is a zombie) and `p_starttime` (microseconds since the epoch) | see "Liveness that cannot answer" below; never a deletion |
+| `hook_start` (the hook's own start time, for its deadline) | `/proc/self/stat` field 22 | the same `sysctl` read, on its own pid | the deadline is 2.5 s from Python's start instead of 3 s from the process's |
 | `stat` (the shim's size and inode) | `stat -c '%s %i'` | `stat -f '%z %i'` | the shim `exec`s Python, which reads the inbox itself |
 
-- **The start times in the `agy` record** (`pid_start`, `waker_pid_start`) use the platform's
-  form, so a recycled pid reads as dead on both. The registry row keeps the bus-wide rule
-  (protocol.md, "Liveness"): its `pid_start` is `null` on macOS, with the bare pid check. The
-  `waker_dead` overlay reads the record's values.
+- **One start-time form per platform, for writing and for comparing.** `pid_start`,
+  `waker_pid_start` and every comparison against them use the `liveness` form above: field 22
+  on Linux, `p_starttime` on macOS. The launcher writes `pid_start` for its own pid, which is
+  `agy`'s after the `exec`, with the same reader every later comparison uses. The hook's
+  `hook_start` is the same read. The registry row keeps the bus-wide rule (protocol.md,
+  "Liveness"): its `pid_start` is `null` on macOS, with the bare pid check, which is why the
+  overlay below reads the record's values instead.
+- **Liveness that cannot answer.** Only a definite answer makes the record stale: `kill`
+  reports no such process, or the start time is read and differs. A read that cannot answer (the
+  `sysctl` call fails, or returns no entry while `kill` says the pid exists) **never deletes
+  anything**, not the record, the token or the lock, by the waker or by `spanreed list`. For
+  `agy`'s pid, the waker sets wake `blind` with the note "liveness unreadable" and tries again
+  next cycle. For the waker's pid, the overlay reads `waker_dead` with the note "waker liveness
+  unreadable". Both are not live.
+- **A row whose record is missing is not live.** If a row has a non-null `agy` field and
+  `agy/<pid>.json` does not exist or cannot be parsed, `StateStore.list_agents` overlays
+  `waker_dead` with the note "session record missing". Peers mirror it like the other overlay.
+- **The waker tests the lock reader at launch.** It runs the doctor's `lock_table` self-test:
+  a child process takes a `flock` on a temporary file, and the reader must report it held by
+  that child, then not held after release. If the test fails, the record gets
+  `lock_table: unavailable` with the reason, in the same write that sets wake `off`. This
+  covers an `lsof` that answers wrongly instead of failing. `lsof`'s Darwin support may not
+  report `flock` locks at all, so a blank lock field would read as "not held". That is not
+  verified, and on a Mac this test is what catches it.
 - **The shim does not fork to choose its `stat`.** The launcher sets `SPANREED_AGY_STAT=gnu` or
   `bsd` in the environment, which hooks inherit (measured on Linux), and the shim branches on
   it. Both forms print `<size> <inode>`, the format of `.fast`.
-- **When the lock table cannot be read, the hooks fall back to the conversation id.** Ignoring
-  every event, as the conversation rule otherwise would, would stop delivery entirely. So the
-  hook handles an event from the recorded conversation, and adopts a different one on
-  SessionStart (which fires after `/clear`, measured) or on Stop (the first a resumed
-  conversation fires). Wake is `off` in this case, so the waker sends no rings. The cost is the
-  case the lock rule exists for: a hidden turn in a cleared conversation, started by something
-  other than our waker (the agent's own token, say), could take a notice. Mail is not lost by
-  this, only possibly announced out of sight; it stays in the inbox for `recv_messages`.
-- **`lsof` costs a process.** On macOS the conversation rule runs it on every Python-path hook
-  event, inside the deadline. If it is too slow, the hook misses its deadline, and the mail
-  waits for the next call: a delay, never a false delivery.
+- **The shim does not fork to choose its `stat`.** The launcher sets `SPANREED_AGY_STAT=gnu` or
+  `bsd` in the environment, which hooks inherit (measured on Linux), and the shim branches on
+  it. Both forms print `<size> <inode>`, the format of `.fast`.
+- **When the record says the lock table is unavailable, the hooks fall back to the
+  conversation id** (approved by the owner, [the owner's follow-up on PR #147](https://github.com/Monkopedia/spanreed/pull/147#issuecomment-7603420890)). Only the waker decides
+  this, at launch, and it writes `lock_table: unavailable` in the same record write that sets
+  wake `off`. A hook's own failed read never triggers the fallback: with the record saying
+  `available`, that event is ignored, as the conversation rule says. In the fallback, the hook
+  handles an event from the recorded conversation, and adopts a different one on SessionStart
+  (which fires after `/clear`, measured) or on Stop (the first a resumed conversation fires).
+  Ignoring every event instead would stop delivery entirely. Wake is `off`, so the waker sends
+  no rings. **The cost** is what the lock rule exists to prevent:
+  - a hidden turn in a cleared conversation, started by something other than our waker (the
+    agent's own token, say), could take a notice;
+  - a subagent, if subagents fire hooks under their own conversation id (not measured, items 5
+    and 12), would have its Stop adopt its conversation. Notices would then commit there, and
+    the main conversation's events would be ignored until its own Stop adopts it back.
+
+  Mail is not lost by either, only possibly announced out of sight. It stays in the inbox for
+  `recv_messages`.
+- **`lsof` is the only process a hook starts on macOS.** The conversation rule runs it on every
+  Python-path hook event, inside the deadline. The hook's other macOS reads, its session's
+  liveness for the parent check and its own start time, are in-process `sysctl` calls, with no
+  fork. How long `lsof` takes is not measured. If it is too slow, the hook misses its deadline,
+  and the mail waits for the next call: a delay, never a false delivery.
 - **No `lsof`, or a platform that is neither Linux nor macOS**, reads as every check failing:
   wake `off`, with the hooks' fallback.
 
@@ -778,10 +812,12 @@ change to any rule below must keep all three.
      higher `invocationNum`, or Stop with `NO_TOOL_CALL`). That event must also pass the
      conversation rule's lock check, which ignores any event from a conversation whose presence
      lock `agy` does not hold. So a hidden conversation (a cleared one, or one woken by a ring
-     that raced a `/clear`) can neither inject a notice nor commit one. **Exception, stated:** where
-     the lock table cannot be read (a macOS form failing; see "Linux and macOS"), the hooks fall
-     back to the conversation id, and wake is `off`, so no ring of ours starts a hidden turn. A
-     hidden turn started some other way could then commit a notice.
+     that raced a `/clear`) can neither inject a notice nor commit one. **Exception, stated, and
+     approved by the owner:** where the record says `lock_table: unavailable` (the waker's
+     launch test failed; see "Linux and macOS"), the hooks fall back to the conversation id. Wake
+     is then `off`, so no ring of ours starts a hidden turn. A hidden turn started some other
+     way, or a subagent's turn if subagents fire hooks under their own id, could then commit a
+     notice. A hook's own failed lock read does not trigger this; that event is ignored.
    - **Every other event rolls the notice back or is ignored**, and neither moves the marker.
    - **A settlement is written before anything else can fail.** Step 4 writes the rollback or
      commit to the record at once, under the lock, whatever the deadline says. So a hook that
@@ -929,7 +965,8 @@ one:
   `/clear` and for `--conversation` at launch: the open conversation's lock is held, and `/clear`
   releases the old one. `/resume` inside the TUI is item 9 of "Not verified yet". The hook rolls back
   any pending notice, records the new conversation, and then handles the event as "same".
-- **The lock table cannot be read:** the fallback in "Linux and macOS".
+- **The record says `lock_table: unavailable`:** the fallback in "Linux and macOS". A lock read
+  that fails in this hook alone, with the record saying `available`, is "anything else" below.
 - **Anything else** (the lock is not held, or both are held):
   ignored. The event neither injects, nor commits, nor re-records, and its hook prints `{}`.
   The one thing it may do is step 3's rollback-only path, for an event from the pending
@@ -992,7 +1029,8 @@ untested version never reads as tested. Each cycle, wake is the first of these t
 2. `starting`, until the launch probe has finished.
 3. `no_conversation`, while no conversation is recorded.
 4. `held`, while the recorded conversation's presence lock is not held by `agy`.
-5. `blind`, while the status cannot be read, or after 3 cycles in a row without the record
+5. `blind`, while the status cannot be read, while `agy`'s liveness cannot be read ("Linux and
+   macOS"), or after 3 cycles in a row without the record
    lock. This includes a launch probe in which only `GetConversation` failed: wake goes from
    `starting` to `blind`, not to the live value.
 6. `stalled`, under the rule above. With the status unreadable, step 5 applies instead, so a
@@ -1233,8 +1271,10 @@ told the session cannot be woken until the peer updates.
 | the waker cannot take the record lock 3 cycles in a row | `blind`; the note says "record lock held" | not rung and no ring counted while the lock is missing; back when the lock is taken |
 | `RUNNING` for 10 minutes with mail past the marker (G18) | `stalled`; the note gives the minutes | not rung; senders told not live; delivered at the turn's next model call |
 | the waker died, `agy` still running | `waker_dead`, overlaid on read (above), and so on peers too | shown at the next turn; restart with `spanreed agy` |
-| `agy` exited | the row is stale by pid; the waker deletes the record and token | as for any stopped session |
-| a platform check cannot answer (see "Linux and macOS") | `off`, or `waker_dead` for liveness; the note names the check | shown at the next turn |
+| `agy` exited (a definite answer: no such pid, or a different start time) | the row is stale by pid; the waker deletes the record and token | as for any stopped session |
+| `agy`'s liveness cannot be read | `blind`, "liveness unreadable"; nothing is deleted | as for `blind` |
+| the row's session record is missing | `waker_dead`, "session record missing", overlaid on read | shown at the next turn, if a hook can still find its session; otherwise not announced, but still in the inbox |
+| a launch platform check cannot answer, or the lock self-test fails (see "Linux and macOS") | `off`; the note names the check | shown at the next turn |
 
 The waker logs every ring, probe result and state change to `agy/<pid>.log`, never the token.
 Anything it did not expect is logged with its traceback, and the waker sets `off` and exits. `agy`

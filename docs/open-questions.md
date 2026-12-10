@@ -448,9 +448,13 @@ acceptance test). Each entry keeps its reasoning and alternatives as the record 
   check and the hook's start time all read `/proc`, and the shim uses GNU `stat`. The
   recommendation was Linux only for v1. **Decided the other way: macOS is in v1.** The `/proc`
   parts are redesigned with macOS equivalents (`architecture.md`, "Linux and macOS"). The Mac in
-  the fleet cannot run anything before release, so the macOS forms are designed from documented
+  the fleet cannot run anything before release ([the owner's follow-up comment](https://github.com/Monkopedia/spanreed/pull/147#issuecomment-7603420890), which replaces
+  the first comment's "Measure on the Mac before building"), so the macOS forms are designed from documented
   behaviour, marked not measured, and each fails safe: wake `off` or not live with the check
-  named, never `on`, and the hook still delivers at the next turn. `spanreed agy --doctor` is the
+  named, never `on`, and the hook still delivers at the next turn.
+  The same comment approves the fallback used when the lock table is unavailable: the hooks
+  match on the conversation id alone, wake shows `off`, and the stated exception to invariant 1
+  is accepted. `spanreed agy --doctor` is the
   validation path: run on a Mac, it reports each platform check by name.
 - **G14. Rings that do not deliver: the retry schedule, and what ends `off`.** While mail is
   past the marker and the conversation is idle, the waker rings again after 15 s, 60 s and
@@ -514,11 +518,11 @@ acceptance test). Each entry keeps its reasoning and alternatives as the record 
   wake returns to the live value when a hook commits or `runState` leaves `RUNNING`. Why:
   senders should not be told "live" for a session that has held their mail for minutes.
   Two parts of this are choices too:
-  - **When the clock starts.** *Recommended: the later of the start of the run of `RUNNING`
+  - **When the clock starts.** *Decided (as revised in 4d7c3b6): the later of the start of the run of `RUNNING`
     reads and the arrival of the oldest line past the committed marker.* Counting from the
     start of `RUNNING` alone would mark a 30-minute turn `stalled` the moment mail arrives at
     minute 29, though its next model call may be seconds away.
-  - **What counts as waiting.** *Recommended: pending lines count*, as they do for the waker's
+  - **What counts as waiting.** *Decided (as revised in 4d7c3b6): pending lines count*, as they do for the waker's
     ring rule, since a pending notice is not yet known to have reached a call that ran.
 
   Alternatives: a note only, with wake left `on`, which keeps senders' verdicts unchanged; or

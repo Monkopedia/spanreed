@@ -134,7 +134,9 @@ state changes. The states are `starting`, `no_conversation`, `on`, `on_untested`
 `stalled` and `off`. Only `on` and `on_untested` are live: a reader treats any other value,
 including one it does not know, as not live, so a state added later fails safe; `architecture.md` ("When things break: what the bus shows") says what each means for mail.
 `StateStore.list_agents` overlays `waker_dead` on read when the record's waker pid is dead,
-recycled, a zombie, or unreadable (architecture.md, "Linux and macOS") while the row's `agy` pid lives. Since the
+recycled, a zombie, or unreadable (architecture.md, "Linux and macOS") while the row's `agy` pid lives,
+and also, with the note "session record missing", when the row's `agy` field is set but its
+`agy/<pid>.json` is missing or unparseable. Since the
 bridge pushes its registry snapshot from `list_agents`, the overlaid value is what peers mirror.
 `StateStore.delivery_verdict`, behind both the CLI `send` and the MCP `send_message`, returns
 live for such a row only when `wake` is `on` or `on_untested`. Otherwise `send` exits 3, and
@@ -272,6 +274,7 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   "probe": {"heartbeat": "pass", "token_enforced": "pass", "send_method": "pass",
             "send_fields": "pass", "get_conversation": "pass"},
   "wake": "on",
+  "lock_table": "available",
   "running_since": null,
   "note": null,
   "conversation_id": "b9433e85-5a8e-420a-9036-db1f736bf839",
@@ -292,9 +295,18 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   `/clear` and `/resume`, and none exists before the first prompt (findings.md, Test 15). So the
   conversation is a field that the hooks rewrite. The pid and its start time are what stay fixed
   for the session's life.
-- **Stale** when `pid` is dead or `pid_start` does not match, by the same test as a registry row.
-  The waker deletes the record, the token and the lock when `agy` exits. A stale set left by a
+- **Stale** only on a definite answer: `kill(pid, 0)` reports no such process, or `pid_start` is
+  read and does not match. A liveness read that cannot answer never makes the record stale, and
+  nothing is deleted on it (architecture.md, "Linux and macOS"). `pid_start` and
+  `waker_pid_start` are written and compared in one form per platform: `/proc/<pid>/stat` field
+  22 on Linux, `kinfo_proc.p_starttime` from `sysctl` on macOS. The registry row's own
+  `pid_start` stays under the bus-wide rule ("Liveness", `null` on macOS).
+  The waker deletes the record, the token and the lock when `agy` has exited. A stale set left by a
   crash is deleted by the next `spanreed agy` or `spanreed list`. The log is kept.
+- `lock_table` is `available` or `unavailable: <reason>`, set by the waker at launch from its
+  lock-reader self-test, in the same write that sets `wake` to `off` when unavailable. Only
+  this field, never a hook's own failed read, switches the hooks to the conversation-id
+  fallback.
 - `port`, `probe` and `conversation_*` are `null` until known. `probe` records each check as
   `pass` or as the reason it failed (architecture.md, "Version policy").
 - `announced_through` is the committed delivery marker: the last inbox `msg_id` that a hook
