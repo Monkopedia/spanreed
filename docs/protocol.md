@@ -26,7 +26,7 @@ logs/sleeper-ops.jsonl  audit log of every remote sleeper operation this host re
 agy/<pid>.json          one record per `spanreed agy` session (#140; designed, not built)
 agy/<pid>.token         that session's CSRF token; deleted when agy exits
 agy/<pid>.lock          that session's flock; every write to its record is made under it
-agy/<pid>.fast          exactly the record's inbox_size_seen while no notice is pending; empty otherwise
+agy/<pid>.fast          "<offset> <inode>" from the record's inbox_size_seen, for the shim; empty while a notice is pending
 agy/<pid>.log           that session's waker log. Never the token.
 ```
 
@@ -130,8 +130,8 @@ only what the last writer saw. The record decides.
 
 `agy` is `null` except on an Antigravity session's row (designed, not built, #140), where it
 is `{"wake": "<state>", "note": "<sentence or null>"}`. The session's waker writes it when the
-state changes. The states are `starting`, `no_conversation`, `on`, `on_untested`, `held` and
-`off`; `architecture.md` ("When things break: what the bus shows") says what each means for mail.
+state changes. The states are `starting`, `no_conversation`, `on`, `on_untested`, `held`, `blind`
+and `off`; `architecture.md` ("When things break: what the bus shows") says what each means for mail.
 `StateStore.list_agents` overlays `waker_dead` on read when the record's waker pid is dead,
 recycled or a zombie (`/proc/<pid>/stat` state `Z`) while the row's `agy` pid lives. Since the
 bridge pushes its registry snapshot from `list_agents`, the overlaid value is what peers mirror.
@@ -278,7 +278,7 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   "announced_through": "<msg_id or null>",
   "notice_pending": {"through": "<msg_id>", "invocation_num": 3,
                      "conversation_id": "b9433e85-5a8e-420a-9036-db1f736bf839"},
-  "inbox_size_seen": 48213,
+  "inbox_size_seen": {"offset": 48213, "inode": 1835121},
   "rings_undelivered": 0,
   "last_ring_at": "2026-12-10T19:58:49Z"
 }
@@ -313,19 +313,24 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   `inbox_size_seen`. Events from a conversation that is neither the recorded one nor the newly
   open one are ignored (`architecture.md`, "The conversation rule"). The launcher sets it to
   `null`. The waker counts pending lines as undelivered.
-- `inbox_size_seen` is the inbox's size when the marker, committed or pending, was last brought to
-  the inbox's end. It is written only in that same record write. A rollback sets it to `null`,
-  and so does the launcher. The Python hook exits early only when `notice_pending` is `null`,
-  `inbox_size_seen` is not `null`, and the inbox's size equals it.
-- `.fast` mirrors that condition for the shim. Before any record write that sets
-  `notice_pending` or sets `inbox_size_seen` to `null`, `.fast` is emptied. It is written, with
-  `inbox_size_seen`, only after a record write that leaves `notice_pending` `null` and
-  `inbox_size_seen` set. So it is always either empty or equal to the record's value
+- `inbox_size_seen` is `{"offset": <bytes>, "inode": <n>}`: the byte offset just past the last
+  complete line the hook **read** when it last brought the marker, committed or pending, to that
+  point, taken from that read and never from a later `stat`, and the inbox's inode at the time.
+  It is written only in that same record write. A rollback sets it to `null`, and so does the
+  launcher. The Python hook exits early only when `notice_pending` is `null`, `inbox_size_seen`
+  is not `null`, and the inbox's current size and inode equal it.
+- `.fast` holds `<offset> <inode>` for the shim, in the format `stat -c '%s %i'` prints. Before
+  any record write that sets `notice_pending` or sets `inbox_size_seen` to `null`, `.fast` is
+  emptied. It is written only after a record write that leaves `notice_pending` `null` and
+  `inbox_size_seen` set. A crash between those two writes leaves an older, smaller value, which
+  an append-only file never matches again. The shim skips only when it matches
   (`architecture.md`, "Invariants", 3).
 - `rings_undelivered` counts rings sent since the count last went back to 0, whatever they
   answered. It goes back to 0 when a hook commits, and whenever a writer sees nothing past the
   marker and nothing pending. At 3, the waker sets `wake` to `off` (G14). `last_ring_at` is when
   the last ring went out, which the waker's backoff (15 s, 60 s, 240 s) counts from.
+  While `wake` is `blind`, a ring that got 200 is not counted; only a non-200 or a timeout is
+  (G17).
 - **Every write to this record**, by any writer, is a read-modify-write of the whole record under
   `agy/<pid>.lock`, then an atomic rename. The hooks wait at most 2 s for the lock, then output
   `{}` and change nothing.

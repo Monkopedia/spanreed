@@ -328,8 +328,8 @@ Design in [`architecture.md`](architecture.md#antigravity-sessions), evidence in
 [findings.md, Test 15](findings.md#test-15-can-another-process-wake-an-antigravity-cli-session-2026-12-10).
 The request is #140: `agy` sessions on the bus, with a live wake of the idle TUI. One policy is
 already the owner's (2026-12-10, on #140): check the version and warn on every launch, and never
-pin `agy`. G1 to G5 are #140's five open questions. G6 to G11 came up while designing, G12 and G13 came up in review 6287561008, G14 in review 6288768200, and G15 and G16 in review
-6289079457. **All are
+pin `agy`. G1 to G5 are #140's five open questions. G6 to G11 came up while designing, G12 and G13 came up in review 6287561008, G14 in review 6288768200, G15 and G16 in review 6289079457,
+and G17 in review 6289320224. **All are
 open.** Each has a recommendation, and the design is written as if each one is taken.
 
 - **G1. Full message or doorbell in `SendAgentMessage`'s `content`.** *Recommendation: a
@@ -345,7 +345,9 @@ open.** Each has a recommendation, and the design is written as if each one is t
   #140's sketch, which keyed the record by conversation. The conversation in one process changes
   with `/clear` and `/resume`, and none exists before the first prompt (measured). So it is a
   field, and the pid is the key. The token is kept out of the record so that the record can be
-  printed.
+  printed. Alternatives: key by conversation, as the sketch had it, which needs a re-key on every
+  `/clear` and leaves no record before the first prompt; or put the token in the record, which
+  is one file fewer but makes the record unsafe to print.
 - **G3. Mail that arrives mid-turn.** Measured: with `queuedMessages` at its default (`queue`),
   a ring sent mid-turn was read at the running turn's next model call, and no extra turn
   followed. *Recommendation: do not ring while `runState` is `RUNNING`. The PreInvocation hook
@@ -369,7 +371,9 @@ open.** Each has a recommendation, and the design is written as if each one is t
   on the auth mode, and list OAuth as not verified.* Spanreed never touches the credential: the
   launcher passes the environment through unchanged. The probe runs whatever the login is, so if
   OAuth changes how the server treats our token, that shows up as `wake: off` with the failed
-  check named, not as a silent failure.
+  check named, not as a silent failure. Alternative: test OAuth before building, which costs a
+  Google-account sign-in on a test machine, and settles whether the token variable behaves the
+  same under it.
 - **G6. Who rings.** *Recommendation: a waker on the receiving side,* forked by the launcher, one
   per `agy` process, tailing that agent's inbox like Claude's Monitor. The alternative is for
   every sender to ring: the MCP `send_message`, the CLI `send`, and the `conjoin` bridge writing
@@ -397,7 +401,9 @@ open.** Each has a recommendation, and the design is written as if each one is t
   worker's rule). The cwd-derived `agent-<hash>` is a Claude session's id in the same directory,
   and an `agy` agent and a Claude agent sharing one inbox would each take the other's mail. Same
   basenames in different directories collide only while both are live, and then the second
-  launch is refused with the first one's pid.
+  launch is refused with the first one's pid. Alternatives: require `--name`, as a Codex worker
+  does, which is explicit but adds a step to every launch; or hash the cwd into a separate
+  namespace (`agent-agy-<hash>`), which never collides but gives peers an unreadable address.
 - **G9. How the hook and the MCP server are installed.** *Recommendation: a native `agy` plugin
   in this repository (`plugins/spanreed-agy/`), installed with `agy plugin install <dir>`*,
   rather than edits to the person's `~/.gemini/config/hooks.json` and `mcp_config.json`. The
@@ -470,9 +476,10 @@ open.** Each has a recommendation, and the design is written as if each one is t
 - **G16. The hook's cost on every model call.** The hook is a Python process, about 105 ms each
   (measured by #147's reviewer, `spanreed --help`, 5 runs), so about 0.8 s per turn at the 8 model
   calls Test 15 measured in one turn. *Recommendation: a POSIX `sh` shim as the hook command.*
-  It compares the inbox's size (`stat -c %s`; GNU, and Linux is G13's scope) with a one-line
-  `agy/<pid>.fast`. `.fast` holds exactly the record's `inbox_size_seen` while no notice is
-  pending, and is empty otherwise. It is emptied before any record write that sets a pending
+  It compares the inbox's size and inode (`stat -c '%s %i'`; GNU, and Linux is G13's scope)
+  with a one-line `agy/<pid>.fast`. `.fast` holds the record's `inbox_size_seen` (the offset the
+  hook read up to, plus the inode) while no notice is pending, and is empty otherwise. After a
+  crash it may hold an older value, which an append-only file never matches again. It is emptied before any record write that sets a pending
   notice or nulls `inbox_size_seen`, and written only after a record write that sets it, so a
   failed write leaves it empty, which is safe. When the size matches a non-empty `.fast`, the
   shim prints `{}` and exits. Otherwise it `exec`s the Python hook. Being `exec`ed keeps the hook's parent `agy`, as the identity check needs. Most model calls
@@ -480,6 +487,17 @@ open.** Each has a recommendation, and the design is written as if each one is t
   turn and keep one hook program. That is simpler and costs latency on every turn of every
   `agy` session. Either way, Stop and SessionStart stay in Python, since they run once per turn
   or less.
+- **G17. What wake reports when the status cannot be read.** If `GetConversation` fails, times
+  out or returns an unknown `runState`, the waker cannot tell idle from running.
+  *Recommendation: a `blind` state.* The session is not reported live, the waker rings without
+  the idle check, and only failed rings (a non-200 or a timeout) count toward the limit of 3.
+  Why: a ring that got 200 cannot be told apart from a long turn, so counting it would turn
+  wake `off`, until a restart, during any tool call over about 315 s. And reporting `on` while
+  unable to see the session would promise a wake the design cannot check. The cost: a server
+  that answers rings with 200 and drops them, while its status is unreadable, stays `blind`
+  indefinitely. That is visible and not `on`, but it never reaches `off`. Alternatives: keep
+  `on` and count every ring, which is simpler but risks a false `off` during a long turn; or
+  set `off` at the first unreadable status, which loses the wake over a transient error.
 
 ## Out-of-scope (for now)
 
