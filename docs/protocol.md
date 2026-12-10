@@ -275,8 +275,9 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   "conversation_seen_at": "2026-12-10T19:58:03Z",
   "conversation_seen_by": "SessionStart",
   "announced_through": "<msg_id or null>",
-  "ring_pending": {"through": "<msg_id>", "sent_at": "2026-12-10T19:58:49Z"},
-  "model_call_at": "2026-12-10T19:58:51Z"
+  "inbox_size_seen": 48213,
+  "rings_undelivered": 0,
+  "last_ring_at": "2026-12-10T19:58:49Z"
 }
 ```
 
@@ -291,22 +292,21 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   crash is deleted by the next `spanreed agy` or `spanreed list`. The log is kept.
 - `port`, `probe` and `conversation_*` are `null` until known. `probe` records each check as
   `pass` or as the reason it failed (architecture.md, "Version policy").
-- `announced_through` is the last inbox `msg_id` that a confirmed doorbell or a next-turn notice
-  has announced. It is not a read cursor, because the agent reads with `recv_messages` as it
+- `announced_through` is the last inbox `msg_id` that the PreInvocation hook has injected, as a
+  notice, into a model call. It is the only record of delivery, and **the hook is its only
+  writer** after the launcher's first value. A ring never moves it (`architecture.md`,
+  "Delivery"). It is not a read cursor, because the agent reads with `recv_messages` as it
   chooses. The launcher sets it to the inbox's last `msg_id` **before** it writes the registry
   row, so pre-launch mail is not replayed and nothing that arrives before the waker's first read
-  is missed. `null` means the inbox was empty at launch, so every line is unannounced. A
-  `msg_id` no longer in the inbox also means every line is unannounced. The waker advances it
-  only for a confirmed ring (`architecture.md`, "Delivery"), never for one that was not
-  answered 200 or not confirmed. The PreInvocation hook advances it when it injects a notice.
-  Both do so under `agy/<pid>.lock`.
-- `ring_pending` is a ring answered 200, mid-turn or idle, that no model call has followed yet.
-  At most one is pending, and new mail is not rung while it is. It is `null` otherwise. It is
-  cleared when a PreInvocation after `sent_at` confirms it (a turn the person started counts), or
-  when it is judged unconfirmed: after 10 s with no model call for an idle ring, and at Stop for
-  a mid-turn ring, which is then rung once more (`architecture.md`, "Delivery").
-- `model_call_at` is written by the PreInvocation hook at every `invocationNum` while a ring is
-  pending. It is the only signal `agy` gives that a model call ran.
+  is missed. `null` means the inbox was empty at launch, so every line is new. A `msg_id` no
+  longer in the inbox also means every line is new. The hook advances it under `agy/<pid>.lock`,
+  after it has written its output.
+- `inbox_size_seen` is the inbox's size at the hook's last look. The hook returns at once while
+  the size is unchanged.
+- `rings_undelivered` counts rings sent since the marker last moved, whatever they answered.
+  The hook resets it to 0 when it advances the marker. At 3 the waker sets `wake` to `off`
+  (G14). `last_ring_at` is when the last ring went out, which the waker's backoff (15 s, 60 s,
+  240 s) counts from. The waker writes both.
 - `waker_pid` / `waker_pid_start` are the double-forked waker's, recorded by the launcher.
 
 **The wake call** that the waker sends, and the probe calls, are specified in `architecture.md`

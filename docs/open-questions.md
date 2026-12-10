@@ -345,12 +345,14 @@ open.** Each has a recommendation, and the design is written as if each one is t
   with `/clear` and `/resume`, and none exists before the first prompt (measured). So it is a
   field, and the pid is the key. The token is kept out of the record so that the record can be
   printed.
-- **G3. A ring that arrives mid-turn.** Measured: with `queuedMessages` at its default (`queue`),
-  it was read at the running turn's next model call, and no extra turn followed.
-  *Recommendation: ring whatever the run state is, and never change the person's
-  `queuedMessages`.* It is their setting, and the measured default already does the right thing.
-  Under `send-immediately`, a ring may interrupt their turn (not measured). That is the
-  behaviour they chose for their own follow-ups.
+- **G3. Mail that arrives mid-turn.** Measured: with `queuedMessages` at its default (`queue`),
+  a ring sent mid-turn was read at the running turn's next model call, and no extra turn
+  followed. *Recommendation: do not ring while `runState` is `RUNNING`. The PreInvocation hook
+  delivers mid-turn mail at the next model call, and the waker rings once the conversation is
+  idle with mail still undelivered. Never change the person's `queuedMessages`.* That keeps the
+  undocumented call to the one case only it can handle, an idle session. A ring that slips into
+  a running turn because `runState` is up to 2 s stale is harmless, because the measured
+  behaviour reads it within the turn.
 - **G4. Registration, given that SessionStart fires only on the first prompt** (measured,
   confirming antigravity-cli#1303) **and not at all for a resumed conversation** (measured).
   *Recommendation:* (a) the launcher writes the registry row at launch, so the session is on the
@@ -373,12 +375,20 @@ open.** Each has a recommendation, and the design is written as if each one is t
   mirrored mail. That spreads the undocumented call and the token to every writer, and needs
   each to read another session's token. A waker on the receiving side gets mail from `conjoin`
   with no change, because the bridge already writes into the inbox.
-- **G7. A next-turn notice.** #140 says that when the wake is off, "mail waits until the agent's
-  next turn", but nothing would surface it at that turn. *Recommendation: a PreInvocation hook
-  that, at `invocationNum` 0, injects the doorbell for mail that no ring has announced.* It uses
-  only documented hook behaviour, so it keeps working when the undocumented wake breaks. It also
-  covers held, unconfirmed and pre-conversation mail. Its cost is a hook process before every
-  model call, which returns at once except at the start of a turn.
+- **G7. What counts as delivered.** *Recommendation: only the PreInvocation hook's injected
+  notice.* The hook runs before every model call. It injects the senders and `msg_id`s of mail
+  past `announced_through`, then advances it, and it is the marker's only writer. The ring only
+  wakes an idle conversation so that the hook can run, and it is retried with backoff while
+  undelivered mail and an idle conversation coexist (G14). The alternative, from earlier
+  revisions of this PR, inferred each ring's delivery from hook timestamps. Three review rounds
+  each found a way for that to strand mail, because "a model call ran after the ring" never
+  proves "the ring was in it". This rests only on documented hook behaviour, and it keeps
+  working when the wake breaks. Costs: a hook process before every model call (it returns at
+  once while the inbox has not grown), and a dependence on `injectSteps` at every
+  `invocationNum`, which is documented but not measured. The coordinator suggested also counting
+  a `recv_messages` call as a receipt. That is left out, because a second writer of the marker is
+  what made the earlier version hard to reason about, and the notice already precedes any such
+  call.
 - **G8. The agent's id.** *Recommendation: `agent-<N>`, where `--name N` defaults to
   `agy-<basename of cwd>`. Refuse while a live row holds it under another pid* (the Codex
   worker's rule). The cwd-derived `agent-<hash>` is a Claude session's id in the same directory,
@@ -397,8 +407,8 @@ open.** Each has a recommendation, and the design is written as if each one is t
   a success, and creates a directory for that id under `brain/`. *Recommendation: replace it with
   validation probes that have no side effect* (architecture.md, "Version policy"): Heartbeat
   with and without the token, `SendAgentMessage` `{}`, a wrongly typed value in each of the four
-  fields, and `GetConversation` with a random id. Then confirm each real ring by watching
-  `runState`. The field checks matter because the server drops unknown fields silently
+  fields, and `GetConversation` with a random id. Delivery itself is judged by G7, never by the
+  probe. The field checks matter because the server drops unknown fields silently
   (measured), so a renamed field would otherwise send an empty message with no error. This
   changes how a policy the owner set is carried out, not the policy itself.
 - **G11. What `--doctor` runs by default.** *Recommendation: no model call.* It starts a
@@ -425,14 +435,21 @@ open.** Each has a recommendation, and the design is written as if each one is t
   notice still working. Neither `agy` nor any of these mechanisms has been tried on macOS, so
   porting them (with `lsof` for the port, for instance) would be designed blind. The owner's
   fleet includes a Mac, so this is his call, not an assumption the design should make.
-- **G14. Wake turned off by failing rings: for good, or until it recovers?** After 3 rings in a
-  row that get no 200, the waker sets wake `off`. *Recommendation: while it is off for this
-  reason, the waker re-runs the behavioural probe every 60 s and returns to the previous state
-  when the probe passes, noting the episode.* A probe pass is the same evidence the launch uses, so
-  returning is not a guess, and a server that was briefly busy should not cost the session its
-  wake until a restart. The alternative is to stay `off` until `spanreed agy` is run again, which
-  is simpler and never flaps. A probe that fails **at launch** stays `off` until a restart either
-  way, because the binary it tested does not change within a process.
+- **G14. Rings that do not deliver: the retry schedule, and what ends `off`.** While mail is
+  past the marker and the conversation is idle, the waker rings again after 15 s, 60 s and
+  240 s. After 3 rings in a row with no delivery, whatever each answered (a non-200, or a 200
+  that started no turn), `wake` becomes `off`. A server that accepts rings and drops them
+  therefore turns the wake off too, instead of leaving senders told "live". *Recommendation:
+  those numbers, and `off` lasts until `spanreed agy` is run again,* with the note saying so.
+  Mail is still delivered by the hook at the next turn, whatever starts it. The behavioural
+  probe cannot tell whether rings are being dropped, so re-probing would not be evidence that
+  the wake works again, and periodic test rings would start turns nobody asked for. The
+  alternative is to try one ring again after the person's next turn (which shows that the server
+  is processing turns), turning `on` if it delivers. That recovers on its own, at the cost of
+  one more state. A probe that fails **at launch** stays `off` until a restart either way,
+  because the binary it tested does not change within a process. (An earlier revision
+  recommended a 60 s re-probe. That was dropped once dropped rings began to count, for the
+  reason above.)
 
 ## Out-of-scope (for now)
 
