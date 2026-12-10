@@ -5,11 +5,13 @@ on:
     tags: ["v*"]
 
 jobs:
-  release:
+  # Runs the same checks as ci.yml, without the publish credentials. A tag can
+  # point at any commit, and main has no branch protection, so CI passing is not
+  # guaranteed for what gets tagged.
+  check:
     runs-on: ubuntu-latest
-    environment: pypi
     permissions:
-      id-token: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -35,8 +37,6 @@ jobs:
             exit 1
           fi
 
-      # Same checks as ci.yml. A tag can point at any commit, and main has no
-      # branch protection, so CI passing is not guaranteed for what gets tagged.
       - name: Format check
         run: uv run ruff format --check
 
@@ -48,6 +48,20 @@ jobs:
 
       - name: Test
         run: uv run pytest
+
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
 
       - name: Build
         run: uv build
