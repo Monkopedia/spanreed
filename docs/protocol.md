@@ -130,8 +130,9 @@ only what the last writer saw. The record decides.
 
 `agy` is `null` except on an Antigravity session's row (designed, not built, #140), where it
 is `{"wake": "<state>", "note": "<sentence or null>"}`. The session's waker writes it when the
-state changes. The states are `starting`, `no_conversation`, `on`, `on_untested`, `held`, `blind`
-and `off`; `architecture.md` ("When things break: what the bus shows") says what each means for mail.
+state changes. The states are `starting`, `no_conversation`, `on`, `on_untested`, `held`, `blind`,
+`stalled` and `off`. Only `on` and `on_untested` are live: a reader treats any other value,
+including one it does not know, as not live, so a state added later fails safe; `architecture.md` ("When things break: what the bus shows") says what each means for mail.
 `StateStore.list_agents` overlays `waker_dead` on read when the record's waker pid is dead,
 recycled or a zombie (`/proc/<pid>/stat` state `Z`) while the row's `agy` pid lives. Since the
 bridge pushes its registry snapshot from `list_agents`, the overlaid value is what peers mirror.
@@ -271,6 +272,8 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   "probe": {"heartbeat": "pass", "token_enforced": "pass", "send_method": "pass",
             "send_fields": "pass", "get_conversation": "pass"},
   "wake": "on",
+  "wake_before": null,
+  "running_since": null,
   "note": null,
   "conversation_id": "b9433e85-5a8e-420a-9036-db1f736bf839",
   "conversation_seen_at": "2026-12-10T19:58:03Z",
@@ -305,8 +308,9 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   `msg_id` no longer in the inbox also means every line is new.
 - `notice_pending` is the notice the PreInvocation hook last injected and has not yet seen run:
   its last line (`through`), its call's `invocation_num`, and the `conversation_id` it went to.
-  The hook records it only after it has printed and flushed the notice, and only within its 3 s
-  deadline. Only events from that conversation settle it. A PreInvocation with a higher
+  The hook records it only after it has printed and flushed the notice, and only while its 3 s
+  deadline, counted from the process's start, has not passed. Only events from that
+  conversation settle it, and the hook writes a settlement at once, before it reads the inbox. A PreInvocation with a higher
   `invocationNum`, or Stop with `NO_TOOL_CALL`, commits it (`announced_through` = `through`).
   Stop with any other reason, a PreInvocation with any other `invocationNum` (0, equal, or
   lower), or a change of the recorded conversation, rolls it back: it is set to `null`, and so is
@@ -333,7 +337,13 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   (G17).
 - **Every write to this record**, by any writer, is a read-modify-write of the whole record under
   `agy/<pid>.lock`, then an atomic rename. The hooks wait at most 2 s for the lock, then output
-  `{}` and change nothing.
+  `{}` and change nothing. The waker waits at most 1 s and skips that cycle. After 3 misses in a
+  row it sets `wake` to `blind`.
+- `wake_before` is the state that `blind` or `stalled` replaced (`on` or `on_untested`), and
+  `null` otherwise. Wake returns to it when the condition clears (`architecture.md`, "Delivery").
+  `running_since` is when the waker first read `RUNNING` in the current run of such reads, and
+  `null` otherwise. `stalled` is set when it is 10 minutes old with mail past the marker (G18).
+  The waker owns both.
 - `waker_pid` / `waker_pid_start` are the double-forked waker's, recorded by the launcher.
 
 **The wake call** that the waker sends, and the probe calls, are specified in `architecture.md`

@@ -329,7 +329,7 @@ Design in [`architecture.md`](architecture.md#antigravity-sessions), evidence in
 The request is #140: `agy` sessions on the bus, with a live wake of the idle TUI. One policy is
 already the owner's (2026-12-10, on #140): check the version and warn on every launch, and never
 pin `agy`. G1 to G5 are #140's five open questions. G6 to G11 came up while designing, G12 and G13 came up in review 6287561008, G14 in review 6288768200, G15 and G16 in review 6289079457,
-and G17 in review 6289320224. **All are
+G17 in review 6289320224, and G18 in review 6289431882. **All are
 open.** Each has a recommendation, and the design is written as if each one is taken.
 
 - **G1. Full message or doorbell in `SendAgentMessage`'s `content`.** *Recommendation: a
@@ -498,6 +498,16 @@ open.** Each has a recommendation, and the design is written as if each one is t
   indefinitely. That is visible and not `on`, but it never reaches `off`. Alternatives: keep
   `on` and count every ring, which is simpler but risks a false `off` during a long turn; or
   set `off` at the first unreadable status, which loses the wake over a transient error.
+- **G18. Mail held behind a long `RUNNING`.** While `runState` reads `RUNNING`, the waker does
+  not ring (G3), and mail waits for the turn's next model call. If the turn is a permission
+  prompt the person walked away from, or a stuck `RUN_STATE_CANCELLING`, that can be
+  indefinite. *Recommendation: after 10 minutes of `RUNNING` with mail past the marker, wake is
+  `stalled`, which is not live.* The note gives the minutes. The waker still does not ring, and
+  wake returns to the state it replaced when a hook commits or `runState` leaves `RUNNING`. Why:
+  senders should not be told "live" for a session that has held their mail for minutes.
+  Alternatives: a note only, with wake left `on`, which keeps senders' verdicts unchanged; or
+  leave it unbounded and stated, as the design had before review 6289431882. The 10 minutes is
+  a guess, not a measurement.
 
 ## Out-of-scope (for now)
 
