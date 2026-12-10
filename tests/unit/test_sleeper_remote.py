@@ -811,13 +811,45 @@ class TestFault:
         (note,) = notes
         assert ENOSPC_TEXT in note
         assert "its record could NOT be updated" in note
-        assert "A resend of it will not be answered while this process lives" in note
+        assert "keeps the answer in memory and gives it to any resend" in note
         fault = audit(switched_on)[-1]
         assert fault["event"] == "fault"
         assert fault["record"] == f"not updated: {ENOSPC_TEXT}"
-        # What a resend gets here is open (open-questions.md, #132): the record
-        # says ``running`` in this live process, so today it waits.
-        assert t.receive(sent).action == "wait"
+        # Owner, 2026-12-10: while this bridge process lives a resend gets the
+        # same failed, never a wait, though the record still says running.
+        receipt = t.receive(sent)
+        assert (receipt.action, receipt.result) == ("reply", result)
+        assert audit(switched_on)[-1]["event"] == "duplicate"
+        # So does a watch on it, and a new link's Target in the same process.
+        assert t.result_if_done(sent["request_id"]) == result
+        relinked = target(switched_on)
+        assert relinked.receive(sent).result == result
+
+    def test_after_a_restart_an_unrecorded_fault_falls_to_the_record(
+        self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The memory is the bridge process's: another process sees only the record."""
+        t = target(switched_on)
+        sent = frame("list")
+        assert t.receive(sent).action == "run"
+        monkeypatch.setattr(Target, "_finish", raise_enospc)
+        real_write = Target._write  # pyright: ignore[reportPrivateUsage]
+
+        def write_only_running(self: Target, request_id: str, record: RequestRecord) -> None:
+            if record.state != "running":
+                raise ENOSPC
+            real_write(self, request_id, record)
+
+        monkeypatch.setattr(Target, "_write", write_only_running)
+        assert run_or_fault(t, sent["request_id"]) is not None
+        monkeypatch.undo()
+        # Rewrite the holder as a dead process, as after a restart.
+        path = switched_on.root / "sleeper-ops" / "in" / "kaladin" / f"{sent['request_id']}.json"
+        record = record_of(switched_on, sent["request_id"])
+        path.write_text(record.model_copy(update={"bridge_pid": dead_pid()}).model_dump_json())
+        later = target(switched_on, bridge_pid=os.getppid(), bridge_pid_start=None)
+        answer = later.receive(sent).result
+        assert answer is not None and answer["outcome"] == "interrupted"
 
     def test_a_record_that_cannot_be_read_still_answers_and_is_noted(
         self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch
@@ -834,12 +866,15 @@ class TestFault:
         assert (result["outcome"], result["exit"]) == ("failed", 1)
         assert ENOSPC_TEXT in result["stderr"]
         assert "Whether it ran is not known" in result["stderr"]
-        monkeypatch.undo()
-        assert record_of(switched_on, sent["request_id"]).state == "queued"
         (note,) = notes
         assert "op unknown" in note and "could NOT be updated" in note
         fault = audit(switched_on)[-1]
         assert (fault["event"], fault["op"]) == ("fault", None)
+        # The resend is answered from memory, before its record would be read.
+        receipt = t.receive(sent)
+        assert (receipt.action, receipt.result) == ("reply", result)
+        monkeypatch.undo()
+        assert record_of(switched_on, sent["request_id"]).state == "queued"
 
     def test_a_fault_after_the_result_was_stored_answers_the_stored_result(
         self, switched_on: StateStore, monkeypatch: pytest.MonkeyPatch

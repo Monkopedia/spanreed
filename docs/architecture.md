@@ -1583,7 +1583,9 @@ create-only, as a backstop. The worker runs a request only if its record is
 holds it.
 
 On a `sleeper-op` whose record already exists, the record decides, whatever the
-frame's `expires_at` says:
+frame's `expires_at` says (except while this bridge process holds a `failed`
+answer it could not store in the record; that answer decides; see "When things
+break"):
 - **`done`**: send the stored result again; log `duplicate`. Nothing runs.
 - **`queued` or `running` in a live process** (this one, or an earlier bridge process for the
   same peer that hasn't exited yet): send nothing now. This bridge watches the
@@ -1640,9 +1642,13 @@ fail with "name already held" and report a failure for something that worked.
   fault is put on the peer record's note, with whether the record could be
   updated, and logged as a `fault` line if the log can be written. It is never
   treated as "another process holds it": that would leave the request waiting
-  for an answer nothing writes, with no trace (#55; CLAUDE.md rule 7). What a
-  resend gets when the record could **not** be updated is open
-  (`open-questions.md`).
+  for an answer nothing writes, with no trace (#55; CLAUDE.md rule 7). If the
+  record could **not** be updated (owner, 2026-12-10, #132), the bridge process
+  keeps the `failed` answer **in memory** and gives it to every resend it
+  receives while it lives, ahead of the record, which still says `queued` or
+  `running` or cannot be read. After the process exits the memory is gone and
+  the record's own rules apply: `running` in a dead process is answered
+  `interrupted`; `queued` in a dead process is re-queued, or `expired`.
 - **Duplicated on reconnect.** Covered by the idempotency record above.
 - **The requesting CLI is killed** before its timeout. Its `.json` or `.sent` file
   stays, but the bridge sends it only until `expires_at` and then renames it

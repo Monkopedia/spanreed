@@ -150,6 +150,14 @@ def _parse(frame: dict[str, Any], now: datetime) -> tuple[str, datetime]:
     return op, expires_at
 
 
+_unrecorded: dict[tuple[Path, str, int, int | None, str], dict[str, Any]] = {}
+"""``failed`` answers to faults whose record could not be updated, by root, peer,
+bridge process (pid and start time) and request id. In memory, so it lasts as long as the
+bridge process: every resend it receives gets the same answer, and after a restart the
+record's own rules apply (owner, 2026-12-10, #132)."""
+_unrecorded_lock = threading.Lock()
+
+
 class Target:
     """This host, answering one peer's sleeper requests, for one bridge process.
 
@@ -216,6 +224,17 @@ class Target:
                     f"The requester's CLI will time out with 'not answered'."
                 ),
             )
+        remembered = self._unrecorded(request_id)
+        if remembered is not None:
+            # Ahead of the record, which says ``queued`` or ``running`` here or
+            # cannot be read: like the record, it decides whatever the frame says.
+            self._log(
+                "duplicate",
+                request_id=request_id,
+                op=frame.get("op"),
+                outcome=remembered.get("outcome"),
+            )
+            return Receipt("reply", request_id, remembered)
         try:
             op, expires_at = _parse(frame, now)
         except _Invalid as exc:
@@ -308,7 +327,12 @@ class Target:
         return Receipt("run", request_id)
 
     def result_if_done(self, request_id: str) -> dict[str, Any] | None:
-        """The stored result, once the record is ``done``; for a ``wait`` receipt."""
+        """The stored result, once the record is ``done``; for a ``wait`` receipt.
+
+        A fault's ``failed`` answer that could not be stored counts as stored."""
+        remembered = self._unrecorded(request_id)
+        if remembered is not None:
+            return remembered
         record = self._read(request_id)
         return record.result if record is not None and record.state == "done" else None
 
@@ -374,7 +398,9 @@ class Target:
         already ``done`` stored its result before the fault (which was in the
         audit line), and every resend is answered with that result, so this
         answer is the same. The fault goes on the peer record either way, and in
-        a ``fault`` audit line if the log can be written. Never raises.
+        a ``fault`` audit line if the log can be written. A record that cannot be
+        updated leaves the answer in memory for this bridge process, and every
+        resend it receives gets it (owner, 2026-12-10). Never raises.
         """
         error = f"{type(exc).__name__}: {exc}"
         check = f"Check `spanreed sleeper list --host {self.self_host}`."
@@ -424,6 +450,8 @@ class Target:
                     stored = "its record was stored as failed"
         except Exception as write_exc:
             store_error = f"{type(write_exc).__name__}: {write_exc}"
+            with _unrecorded_lock:
+                _unrecorded[self._memo_key(request_id)] = result
         log_error: str | None = None
         try:
             self._log(
@@ -448,9 +476,9 @@ class Target:
         else:
             text += (
                 f", but its record could NOT be updated ({store_error}), so "
-                f"sleeper-ops/in/{self.peer}/{request_id}.json still says it is in progress "
-                f"in this bridge process. A resend of it will not be answered while this "
-                f"process lives."
+                f"sleeper-ops/in/{self.peer}/{request_id}.json still says it is in progress. "
+                f"This bridge process keeps the answer in memory and gives it to any resend "
+                f"while it lives; after a restart the record's own rules apply."
             )
         if log_error is not None:
             text += f" The audit line could not be written either ({log_error})."
@@ -548,6 +576,14 @@ class Target:
         """
         with _records_lock(self._dir):
             yield
+
+    def _memo_key(self, request_id: str) -> tuple[Path, str, int, int | None, str]:
+        return (self.store.root, self.peer, self.bridge_pid, self.bridge_pid_start, request_id)
+
+    def _unrecorded(self, request_id: str) -> dict[str, Any] | None:
+        """This bridge process's ``failed`` answer to a fault it could not record, if any."""
+        with _unrecorded_lock:
+            return _unrecorded.get(self._memo_key(request_id))
 
     def _path(self, request_id: str) -> Path:
         return self._dir / f"{request_id}.json"
