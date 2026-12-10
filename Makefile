@@ -21,8 +21,9 @@ install:
 	$(UV) sync
 
 install-plugin:
-	@echo "Loading plugin from $(CURDIR)/plugins/spanreed into Claude Code (user scope)..."
-	claude /plugin install $(CURDIR)/plugins/spanreed --scope user
+	@echo "Adding $(CURDIR) as the spanreed marketplace and installing spanreed@spanreed (user scope)..."
+	claude plugin marketplace add $(CURDIR)
+	claude plugin install spanreed@spanreed --scope user
 
 uninstall:
 	$(UV) tool uninstall spanreed-bus 2>/dev/null || true

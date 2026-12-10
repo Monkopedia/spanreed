@@ -42,7 +42,7 @@ make fmt          # ruff format + ruff check --fix
 make check        # everything (CI parity)
 ```
 
-For dev install of the plugin: `make install-plugin` (puts the plugin into Claude Code at user scope from the local dir).
+For dev install of the plugin: `make install-plugin` (adds this checkout as the `spanreed` marketplace, then installs `spanreed@spanreed` at user scope).
 
 ## Commit style
 

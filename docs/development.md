@@ -14,7 +14,8 @@ uv run pre-commit install     # enable pre-commit hooks
 Optionally load the plugin from your working copy:
 
 ```bash
-make install-plugin           # claude /plugin install ./plugins/spanreed --scope user
+make install-plugin           # claude plugin marketplace add $PWD
+                              # claude plugin install spanreed@spanreed --scope user
 ```
 
 ## Common tasks
