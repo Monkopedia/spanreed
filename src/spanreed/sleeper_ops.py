@@ -129,12 +129,15 @@ def create(
             f"{' and '.join(missing)} not found on PATH; a sleeper runs both by absolute "
             f"path, resolved here at create"
         )
-    if args.trust:
-        # Before the record exists, so a failure leaves nothing half made.
+
+    def grant_trust() -> None:
         try:
             trust_folder(cwd)
         except TrustError as exc:
             raise SleeperError(f"--trust: {exc}") from None
+
+    # After every refusal and before the record exists: a refused create
+    # trusts nothing (#148), and a failed grant leaves nothing half made.
     record = store.create_sleeper(
         SleeperRecord(
             name=name,
@@ -149,7 +152,8 @@ def create(
             spanreed_path=str(resolved["spanreed"]),
             path_env=path_env,
             created_at=datetime.now(UTC),
-        )
+        ),
+        before_write=grant_trust if args.trust else None,
     )
     out(
         f"created sleeper {record.name} ({record.agent_id}), ASLEEP\n"

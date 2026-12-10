@@ -1077,7 +1077,9 @@ class StateStore:
 
     # ------------------------------------------------------------------ sleepers
 
-    def create_sleeper(self, record: SleeperRecord) -> SleeperRecord:
+    def create_sleeper(
+        self, record: SleeperRecord, before_write: Callable[[], None] | None = None
+    ) -> SleeperRecord:
         """Record a new, asleep sleeper and give it a registry row.
 
         Refuses (:class:`SleeperError`) a name that already has a record, or
@@ -1085,6 +1087,11 @@ class StateStore:
         since two holders of a name split its mail. ``read_through`` is set to
         the end of the inbox, so a sleeper re-created under a retired one's name
         (``retire`` keeps the inbox) does not replay that history.
+
+        ``before_write`` runs after every refusal and before anything is
+        written, so whatever it does happens only for a create that goes ahead,
+        and an exception from it leaves nothing created (``create --trust``,
+        #148). It runs under the registry lock, which it must not take.
 
         The record is written before the row. A crash between the two leaves a
         record without a row, which :meth:`list_agents` covers.
@@ -1104,7 +1111,6 @@ class StateStore:
                         f"that agent first."
                     )
             record = record.model_copy(update={"read_through": self._inbox_end(record.agent_id)})
-            self.sleepers.write(record)
             row = self._sleeper_row(record, None)
             with self._registry_lock():
                 rows = self._read_registry_unlocked()
@@ -1115,11 +1121,13 @@ class StateStore:
                     (a for a in rows if a.agent_id == record.agent_id and not is_stale(a)), None
                 )
                 if taken is not None:
-                    self.sleepers.delete(record.name)
                     raise SleeperError(
                         f"{record.name!r} was taken by {taken.agent_id} (pid {taken.pid}) "
                         f"while the sleeper was being created; nothing was created"
                     )
+                if before_write is not None:
+                    before_write()
+                self.sleepers.write(record)
                 agents = [a for a in rows if a.agent_id != record.agent_id]
                 self._write_registry_unlocked([*agents, row])
         return record
