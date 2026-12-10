@@ -26,6 +26,7 @@ logs/sleeper-ops.jsonl  audit log of every remote sleeper operation this host re
 agy/<pid>.json          one record per `spanreed agy` session (#140; designed, not built)
 agy/<pid>.token         that session's CSRF token; deleted when agy exits
 agy/<pid>.lock          that session's flock, for `announced_through`
+agy/<pid>.fast          the inbox size the PreInvocation shim may skip at; empty while a notice is pending
 agy/<pid>.log           that session's waker log. Never the token.
 ```
 
@@ -275,6 +276,7 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   "conversation_seen_at": "2026-12-10T19:58:03Z",
   "conversation_seen_by": "SessionStart",
   "announced_through": "<msg_id or null>",
+  "notice_pending": {"through": "<msg_id>", "invocation_num": 3},
   "inbox_size_seen": 48213,
   "rings_undelivered": 0,
   "last_ring_at": "2026-12-10T19:58:49Z"
@@ -292,21 +294,30 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   crash is deleted by the next `spanreed agy` or `spanreed list`. The log is kept.
 - `port`, `probe` and `conversation_*` are `null` until known. `probe` records each check as
   `pass` or as the reason it failed (architecture.md, "Version policy").
-- `announced_through` is the last inbox `msg_id` that the PreInvocation hook has injected, as a
-  notice, into a model call. It is the only record of delivery, and **the hook is its only
-  writer** after the launcher's first value. A ring never moves it (`architecture.md`,
-  "Delivery"). It is not a read cursor, because the agent reads with `recv_messages` as it
-  chooses. The launcher sets it to the inbox's last `msg_id` **before** it writes the registry
-  row, so pre-launch mail is not replayed and nothing that arrives before the waker's first read
-  is missed. `null` means the inbox was empty at launch, so every line is new. A `msg_id` no
-  longer in the inbox also means every line is new. The hook advances it under `agy/<pid>.lock`,
-  after it has written its output.
-- `inbox_size_seen` is the inbox's size at the hook's last look. The hook returns at once while
-  the size is unchanged.
-- `rings_undelivered` counts rings sent since the marker last moved, whatever they answered.
-  The hook resets it to 0 when it advances the marker. At 3 the waker sets `wake` to `off`
-  (G14). `last_ring_at` is when the last ring went out, which the waker's backoff (15 s, 60 s,
-  240 s) counts from. The waker writes both.
+- `announced_through` is the committed delivery marker: the last inbox `msg_id` that a hook
+  injected as a notice into a model call that is **known to have run**. It is the only record of
+  delivery. After the launcher's first value, only the hooks write it, and a ring never moves it
+  (`architecture.md`, "Delivery"). It is not a read cursor: the agent reads with `recv_messages`
+  as it chooses. The launcher sets it to the inbox's last `msg_id` **before** it writes the
+  registry row, so pre-launch mail is not replayed and nothing that arrives before the waker's
+  first read is missed. `null` means the inbox was empty at launch, so every line is new. A
+  `msg_id` no longer in the inbox also means every line is new.
+- `notice_pending` is the notice the PreInvocation hook last injected and has not yet seen run:
+  its last line (`through`) and its call's `invocation_num`. A later PreInvocation in the same
+  turn, or Stop with `NO_TOOL_CALL`, commits it (`announced_through` = `through`). Stop with any
+  other reason, or a PreInvocation with `invocationNum` 0, rolls it back (sets it to `null`).
+  The launcher sets it to `null`. The waker counts pending lines as undelivered.
+- `inbox_size_seen` is the inbox's size when the marker, committed or pending, was last brought to
+  the inbox's end. It is written only in that same record write. A rollback sets it to `null`,
+  and so does the launcher. The PreInvocation hook exits early only when the inbox's size equals
+  it **and** `notice_pending` is `null`.
+- `rings_undelivered` counts rings sent since the last commit, whatever they answered. At 3, the
+  waker sets `wake` to `off` (G14). `last_ring_at` is when the last ring went out, which the
+  waker's backoff (15 s, 60 s, 240 s) counts from. The waker writes both, and a hook resets
+  `rings_undelivered` to 0 when it commits.
+- **Every write to this record**, by any writer, is a read-modify-write of the whole record under
+  `agy/<pid>.lock`, then an atomic rename. The hooks wait at most 2 s for the lock, then output
+  `{}` and change nothing.
 - `waker_pid` / `waker_pid_start` are the double-forked waker's, recorded by the launcher.
 
 **The wake call** that the waker sends, and the probe calls, are specified in `architecture.md`
@@ -314,8 +325,9 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
 so they are not restated here. The doorbell text is for the model to read, and nothing parses
 it.
 
-**Hooks.** The plugin's `hooks.json` runs `spanreed agy-hook session-start|stop|pre-invocation`
-as single simple commands. Each reads `agy`'s hook JSON on stdin and writes `{}` or
+**Hooks.** The plugin's `hooks.json` runs `spanreed agy-hook session-start|stop` and, for
+PreInvocation, a POSIX `sh` shim that reads `agy/<pid>.fast` and either prints `{}` or `exec`s
+`spanreed agy-hook pre-invocation` (G16). Each is a single simple command. Each reads `agy`'s hook JSON on stdin and writes `{}` or
 `{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}` to stdout. `agy` parses that
 output strictly (protojson), so no other key may appear.
 
@@ -444,7 +456,7 @@ Agents are addressed by `agent_id`. An id is **minted** from the directory a ses
 ### Minting (`session-start`, `register`)
 
 - Default: `agent_id = "agent-" + sha256(absolute_cwd)[:8]`. Display name = basename of cwd.
-- Override: `SPANREED_AGENT_NAME` env var → `agent_id = "agent-<name>"`, display name = `<name>`.
+- Override: `SPANREED_AGENT_NAME` env var → `agent_id = "agent-<name>"`, display name = `<name>`. The resulting id must be legal (see **Agent id syntax** below); an override containing `@`, `/`, or a space is refused at derivation rather than producing an id that later misroutes.
 
 **Designed, not built (Antigravity sessions, G12 in `open-questions.md`):** `SPANREED_AGY_SESSION=<pid>`
 comes before every other rule, in both `derive_agent_identity` and `session_agent_identity`, but
@@ -454,7 +466,7 @@ live. Then the id is that record's `agent_id`. `spanreed agy` sets the variable,
 use to register over the `agy` session's row (`session-start` upserts unconditionally; #123).
 The plugin's hooks and MCP server are children of `agy` and pass the parent check. A `claude`
 started under `agy` does not, and nor does a command the agent runs in its shell, which resolves
-as an unanchored caller. The resulting id must be legal (see **Agent id syntax** below); an override containing `@`, `/`, or a space is refused at derivation rather than producing an id that later misroutes.
+as an unanchored caller.
 
 **Designed, not built (adopting a running agent, A7 in `open-questions.md`):** a sleeper's runner also sets `SPANREED_AGENT_ID`, which outranks `SPANREED_AGENT_NAME`, so an adopted sleeper whose id is not `agent-<name>` comes back under its own id. It must be a legal unqualified id. For every other sleeper it equals `agent-<name>`, so nothing changes. It applies at **both** places that read the override: the minting rule above (`derive_agent_identity`), and precedence 1 of "Resolving" below (`session_agent_identity`), which returns on `SPANREED_AGENT_NAME` without consulting the minting rule. `architecture.md` ("Name and id come apart") lists every caller of each.
 

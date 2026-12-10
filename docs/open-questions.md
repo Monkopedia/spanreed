@@ -328,11 +328,12 @@ Design in [`architecture.md`](architecture.md#antigravity-sessions), evidence in
 [findings.md, Test 15](findings.md#test-15-can-another-process-wake-an-antigravity-cli-session-2026-12-10).
 The request is #140: `agy` sessions on the bus, with a live wake of the idle TUI. One policy is
 already the owner's (2026-12-10, on #140): check the version and warn on every launch, and never
-pin `agy`. G1 to G5 are #140's five open questions. G6 to G11 came up while designing, G12 and G13 came up in review 6287561008, and G14 in review 6288768200. **All are
+pin `agy`. G1 to G5 are #140's five open questions. G6 to G11 came up while designing, G12 and G13 came up in review 6287561008, G14 in review 6288768200, and G15 and G16 in review
+6289079457. **All are
 open.** Each has a recommendation, and the design is written as if each one is taken.
 
 - **G1. Full message or doorbell in `SendAgentMessage`'s `content`.** *Recommendation: a
-  doorbell* naming the count, each sender and `msg_id`, and telling the agent to call
+  doorbell* naming each sender and `msg_id`, and telling the agent to call
   `recv_messages`. Why: the trust model already makes a wake signal a poke and a body data
   fetched through `recv_messages`. It keeps bus mail out of an undocumented channel. And `agy`
   stores every `content` it is sent under `~/.gemini/antigravity-cli/brain/` (measured), which
@@ -375,20 +376,22 @@ open.** Each has a recommendation, and the design is written as if each one is t
   mirrored mail. That spreads the undocumented call and the token to every writer, and needs
   each to read another session's token. A waker on the receiving side gets mail from `conjoin`
   with no change, because the bridge already writes into the inbox.
-- **G7. What counts as delivered.** *Recommendation: only the PreInvocation hook's injected
-  notice.* The hook runs before every model call. It injects the senders and `msg_id`s of mail
-  past `announced_through`, then advances it, and it is the marker's only writer. The ring only
-  wakes an idle conversation so that the hook can run, and it is retried with backoff while
-  undelivered mail and an idle conversation coexist (G14). The alternative, from earlier
-  revisions of this PR, inferred each ring's delivery from hook timestamps. Three review rounds
-  each found a way for that to strand mail, because "a model call ran after the ring" never
-  proves "the ring was in it". This rests only on documented hook behaviour, and it keeps
-  working when the wake breaks. Costs: a hook process before every model call (it returns at
-  once while the inbox has not grown), and a dependence on `injectSteps` at every
-  `invocationNum`, which is documented but not measured. The coordinator suggested also counting
-  a `recv_messages` call as a receipt. That is left out, because a second writer of the marker is
-  what made the earlier version hard to reason about, and the notice already precedes any such
-  call.
+- **G7. What counts as delivered.** *Recommendation: only the hooks.* The PreInvocation hook
+  injects the senders and `msg_id`s of undelivered mail into a model call, and the marker moves
+  once that call is known to have run (G15). The ring only wakes an idle conversation so that
+  the hook can run, and it is retried with backoff (G14). The alternative, from earlier revisions
+  of this PR, inferred each ring's delivery from hook timestamps. Three review rounds each found
+  a way for that to strand mail, because "a model call ran after the ring" never proves "the
+  ring was in it". This rests only on documented hook behaviour, and it keeps working when the
+  wake breaks. Costs: a hook process before every model call (about 0.8 s per turn; G16), and a
+  dependence on `injectSteps` reaching the current call, which is documented but not measured.
+  **Counting `recv_messages` as a receipt is left out**, although the coordinator suggested it.
+  The price is a duplicate notice: mail that lands after a call's PreInvocation and is read by
+  the agent's own `recv_messages`, or by `wait_for_reply`, is still announced at the next model
+  call. That is **one extra notice per awaited reply**, the normal path for an `agy` agent that
+  waits on a peer. The notice tells the agent to skip ids it has already read. The alternative,
+  making the MCP tools a second writer of the marker, removes the duplicate but brings back two
+  writers, which is what made the earlier version hard to reason about.
 - **G8. The agent's id.** *Recommendation: `agent-<N>`, where `--name N` defaults to
   `agy-<basename of cwd>`. Refuse while a live row holds it under another pid* (the Codex
   worker's rule). The cwd-derived `agent-<hash>` is a Claude session's id in the same directory,
@@ -450,6 +453,28 @@ open.** Each has a recommendation, and the design is written as if each one is t
   because the binary it tested does not change within a process. (An earlier revision
   recommended a 60 s re-probe. That was dropped once dropped rings began to count, for the
   reason above.)
+- **G15. When a notice counts as delivered.** A notice is injected before the model call that
+  carries it. That call may never run (the person cancels it) or may fail (quota, a 429, a server
+  error). *Recommendation: commit the marker only once the call is known to have run.* That is
+  when the next PreInvocation in the same turn arrives, or Stop with `NO_TOOL_CALL`. Roll it back
+  on any other Stop, or on a new turn's `invocationNum` 0, and announce again
+  (architecture.md, "Delivery"). The cost is a pending state and a duplicate notice when a
+  cancelled call's notice was in fact kept, which the hooks document suggests (a `systemMessage`
+  "persists in the conversation trajectory"). The alternative, committing when the hook writes
+  its output, is simpler, but a cancelled or failed call then loses its mail: nothing would
+  announce it again and the waker would never ring. Whether Stop fires on a cancel, and with
+  which reason, is not measured.
+- **G16. The hook's cost on every model call.** The hook is a Python process, about 105 ms each
+  (measured by #147's reviewer, `spanreed --help`, 5 runs), so about 0.8 s per turn at the 8 model
+  calls Test 15 measured in one turn. *Recommendation: a POSIX `sh` shim as the hook command.*
+  It compares the inbox's size (`stat -c %s`; GNU, and Linux is G13's scope) with a one-line
+  `agy/<pid>.fast` file, which the Python hook writes as the size when nothing is pending, and
+  empty otherwise. When the two match, it prints `{}` and exits. Otherwise it `exec`s the Python
+  hook. Being `exec`ed keeps the hook's parent `agy`, as the identity check needs. Most model calls
+  then cost a shell start, not a Python one (not measured). The alternative is to accept 0.8 s per
+  turn and keep one hook program. That is simpler and costs latency on every turn of every
+  `agy` session. Either way, Stop and SessionStart stay in Python, since they run once per turn
+  or less.
 
 ## Out-of-scope (for now)
 
