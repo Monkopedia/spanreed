@@ -501,10 +501,18 @@ open.** Each has a recommendation, and the design is written as if each one is t
 - **G18. Mail held behind a long `RUNNING`.** While `runState` reads `RUNNING`, the waker does
   not ring (G3), and mail waits for the turn's next model call. If the turn is a permission
   prompt the person walked away from, or a stuck `RUN_STATE_CANCELLING`, that can be
-  indefinite. *Recommendation: after 10 minutes of `RUNNING` with mail past the marker, wake is
+  indefinite. *Recommendation: after 10 minutes of `RUNNING` with mail waiting, wake is
   `stalled`, which is not live.* The note gives the minutes. The waker still does not ring, and
-  wake returns to the state it replaced when a hook commits or `runState` leaves `RUNNING`. Why:
+  wake returns to the live value when a hook commits or `runState` leaves `RUNNING`. Why:
   senders should not be told "live" for a session that has held their mail for minutes.
+  Two parts of this are choices too:
+  - **When the clock starts.** *Recommended: the later of the start of the run of `RUNNING`
+    reads and the arrival of the oldest line past the committed marker.* Counting from the
+    start of `RUNNING` alone would mark a 30-minute turn `stalled` the moment mail arrives at
+    minute 29, though its next model call may be seconds away.
+  - **What counts as waiting.** *Recommended: pending lines count*, as they do for the waker's
+    ring rule, since a pending notice is not yet known to have reached a call that ran.
+
   Alternatives: a note only, with wake left `on`, which keeps senders' verdicts unchanged; or
   leave it unbounded and stated, as the design had before review 6289431882. The 10 minutes is
   a guess, not a measurement.

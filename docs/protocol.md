@@ -272,7 +272,6 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   "probe": {"heartbeat": "pass", "token_enforced": "pass", "send_method": "pass",
             "send_fields": "pass", "get_conversation": "pass"},
   "wake": "on",
-  "wake_before": null,
   "running_since": null,
   "note": null,
   "conversation_id": "b9433e85-5a8e-420a-9036-db1f736bf839",
@@ -315,7 +314,9 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   Stop with any other reason, a PreInvocation with any other `invocationNum` (0, equal, or
   lower), or a change of the recorded conversation, rolls it back: it is set to `null`, and so is
   `inbox_size_seen`. Events from a conversation that is neither the recorded one nor the newly
-  open one are ignored (`architecture.md`, "The conversation rule"). The launcher sets it to
+  open one are ignored (`architecture.md`, "The conversation rule"), except that an ignored
+  event from the pending notice's own conversation that would roll it back (`invocationNum` 0,
+  or Stop with any reason but `NO_TOOL_CALL`) still does. The launcher sets it to
   `null`. The waker counts pending lines as undelivered.
 - `inbox_size_seen` is `{"offset": <bytes>, "inode": <n>}`: the byte offset just past the last
   complete line the hook **read** when it last brought the marker, committed or pending, to that
@@ -339,11 +340,14 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   `agy/<pid>.lock`, then an atomic rename. The hooks wait at most 2 s for the lock, then output
   `{}` and change nothing. The waker waits at most 1 s and skips that cycle. After 3 misses in a
   row it sets `wake` to `blind`.
-- `wake_before` is the state that `blind` or `stalled` replaced (`on` or `on_untested`), and
-  `null` otherwise. Wake returns to it when the condition clears (`architecture.md`, "Delivery").
-  `running_since` is when the waker first read `RUNNING` in the current run of such reads, and
-  `null` otherwise. `stalled` is set when it is 10 minutes old with mail past the marker (G18).
-  The waker owns both.
+- `wake` is chosen each cycle by the order in `architecture.md` ("How wake is chosen"). Every
+  return to a live state is derived from `version_tested` and `probe`, which do not change
+  within a process, so no earlier state is stored. `off` is terminal for the process.
+- `running_since` is when the waker first read `RUNNING` in the current run of such reads, and
+  `null` otherwise. `stalled` is set 10 minutes after the later of `running_since` and the
+  arrival of the oldest line past `announced_through`, pending lines included (G18). The waker
+  owns it. While the waker cannot take the record lock, the `blind` it reports ("record lock
+  held") is written to the registry row only.
 - `waker_pid` / `waker_pid_start` are the double-forked waker's, recorded by the launcher.
 
 **The wake call** that the waker sends, and the probe calls, are specified in `architecture.md`

@@ -746,7 +746,8 @@ change to any rule below must keep all three.
      disk for a later call to commit.
    - **A notice is tied to its turn by the turn boundary, `invocationNum` 0** (measured: every
      turn's first PreInvocation has `invocationNum` 0, Test 15). That event always rolls back a
-     pending notice, and step 4 persists the rollback. A later call can commit only a notice
+     pending notice from its conversation, and the rollback is written at once: by step 4, or,
+     if the conversation rule ignores the event, by step 3's rollback-only path. A later call can commit only a notice
      injected after the last `invocationNum` 0 that a hook wrote. The hook input carries no
      turn id: the documented fields have none, and the measured key list
      (`conversationId`, `invocationNum`, `initialNumSteps`, `lastUserInput`, `modelName`,
@@ -759,11 +760,12 @@ change to any rule below must keep all three.
    all three of these happen:
    (a) the cancelled turn fires no Stop, or its Stop hook cannot take the lock;
    (b) the next turn's `invocationNum` 0 hook makes no write at all, because its lock wait
-   passes 2 s or it is killed before step 4;
+   passes 2 s or it is killed before its first write;
    (c) `agy` dropped the cancelled call's `systemMessage`, so the model never saw it.
    Then that turn's `invocationNum` 1 commits it. (a) and (c) are item 4 of "Not verified yet",
-   which also asks whether any hook field identifies the turn. (b) needs a second writer holding the lock for 2 s, which only a
-   stopped or stuck hook does. The loss is the announcement only: the mail stays in the inbox,
+   which also asks whether any hook field identifies the turn. (b) needs another writer to hold the lock for 2 s. The waker
+   never holds it across an HTTP call, a `/proc` scan or an inbox read (see "When the waker
+   rings"), so only a stopped or stuck hook does. The loss is the announcement only: the mail stays in the inbox,
    and `recv_messages` returns it.
 
    What this cannot cover is `agy` itself: whether `injectSteps` reaches the current call
@@ -788,8 +790,8 @@ change to any rule below must keep all three.
 
    **One exception, bounded:** while `runState` reads `RUNNING` (a long turn, or perhaps a
    permission prompt; not measured), mail waits under `on` until that turn's next model call.
-   Nothing can deliver it sooner. After 10 minutes of `RUNNING` with mail past the marker, wake
-   is `stalled`, which is not live (G18).
+   Nothing can deliver it sooner. After 10 minutes of `RUNNING` with that mail waiting, wake is
+   `stalled`, which is not live (G18; "How wake is chosen").
 3. **The shim never skips an event that the Python hook would deliver on.**
    - **The Python hook skips only** when `notice_pending` is `null`, `inbox_size_seen` is not
      `null`, and the inbox file's size and inode equal it. `inbox_size_seen` is the byte offset
@@ -829,7 +831,11 @@ error). So the hooks keep two values:
 1. Set a deadline of 3 s from the **process's** start time (`/proc/self/stat`, field 22; the
    shim `exec`s Python, so this is when the shim started). The `hooks.json` timeout is 5 s.
 2. Take `agy/<pid>.lock`, waiting at most 2 s. If it cannot, print `{}` and stop.
-3. Apply the conversation rule (below). If the event is ignored, print `{}` and stop.
+3. Apply the conversation rule (below). If the event is ignored, first apply the
+   **rollback-only path**: if the event's `conversationId` equals `notice_pending`'s and the
+   event is a PreInvocation with `invocationNum` 0 or a Stop with any reason but
+   `NO_TOOL_CALL`, roll the notice back and write the record. A rollback is always safe (at
+   worst a duplicate). Then print `{}` and stop.
 4. Settle any pending notice (the table below). If that changed anything (a commit, a rollback,
    or an adopted conversation), **write the record now**, whatever the deadline says. A
    settlement is never left only in memory.
@@ -881,7 +887,9 @@ one:
   releases the old one. `/resume` inside the TUI is item 9 of "Not verified yet". The hook rolls back
   any pending notice, records the new conversation, and then handles the event as "same".
 - **Anything else** (the lock is not held, or both are held, or the locks cannot be read):
-  ignored. The event neither injects, nor settles, nor re-records, and its hook prints `{}`.
+  ignored. The event neither injects, nor commits, nor re-records, and its hook prints `{}`.
+  The one thing it may do is step 3's rollback-only path, for an event from the pending
+  notice's own conversation that would roll it back anyway.
 
 The waker rings only the recorded conversation, after the presence-lock check described under
 "Which conversation".
@@ -924,19 +932,40 @@ it would turn wake `off`, until a restart, during any single tool call longer th
 `blind` is not `on`, so `delivery_verdict` reports the session as not live and senders are told
 why.
 
-**`blind`'s transitions.** `blind` replaces only `on` or `on_untested`, and the record keeps
-which one (`wake_before_blind`). When a status read succeeds and the record lock can be taken,
-wake returns to that value, so an untested version never reads as tested. It never comes from
-`off`, `held`, `no_conversation`, `starting` or `stalled`. If another state's condition arises
-while `blind` (3 failed rings make it `off`, a new conversation makes it `held`), that state
-replaces `blind`, and `off` still lasts until a restart (G14). The record's `status` field is not
-written while `blind`.
+**`stalled` (G18).** If `runState` has read `RUNNING` for 10 minutes, counted from the later of
+the start of that run of `RUNNING` reads and the arrival of the oldest line past the committed
+marker (pending lines count), wake is `stalled`. The note says "turn running for N min with mail
+waiting". This covers a permission prompt the person walked away from, and a stuck
+`RUN_STATE_CANCELLING`. `stalled` is not live, and the waker does not ring.
 
-**`stalled` (G18).** If `runState` has read `RUNNING` for 10 minutes while mail is past the
-marker, wake is `stalled`, and the note says "turn running for N min with mail waiting". This
-covers a permission prompt the person walked away from, and a stuck `RUN_STATE_CANCELLING`.
-`stalled` is not live, and the waker does not ring. It replaces only `on` or `on_untested`, kept
-in the same field, and returns to it when a hook commits or `runState` leaves `RUNNING`. It sends:
+**How wake is chosen.** The live value is fixed for the process's life: `on` when the version is
+tested and every launch check passed, `on_untested` when it is untested and every check passed
+(`version_tested` and `probe` in the record). Every return to a live state is that value, so an
+untested version never reads as tested. Each cycle, wake is the first of these that applies:
+
+1. **`off`**, once set. **`off` is terminal for the process**: nothing replaces it, not `held`,
+   `blind` or `stalled`. Only a restart with `spanreed agy` clears it (G14).
+2. `starting`, until the launch probe has finished.
+3. `no_conversation`, while no conversation is recorded.
+4. `held`, while the recorded conversation's presence lock is not held by `agy`.
+5. `blind`, while the status cannot be read, or after 3 cycles in a row without the record
+   lock. This includes a launch probe in which only `GetConversation` failed: wake goes from
+   `starting` to `blind`, not to the live value.
+6. `stalled`, under the rule above. With the status unreadable, step 5 applies instead, so a
+   `stalled` session whose status read starts failing reads `blind`. Both are not live. The
+   `RUNNING` clock restarts at the next successful read.
+7. Otherwise, the live value.
+
+The record's `status` field is not written while wake is `blind`.
+
+**The record lock and the waker.** The waker takes `agy/<pid>.lock` only for a read-modify-write
+of the record, waiting at most 1 s. It never holds it across an HTTP call, a `/proc` scan or an
+inbox read. In a cycle where it cannot take the lock, it neither rings nor counts a ring. After 3
+such cycles it sets wake to `blind` with the note "record lock held". It writes that to the
+registry row only, since it cannot write the record. The record is brought up to date at the next
+cycle that takes the lock.
+
+**The ring.** It sends:
 
 ```
 POST http://127.0.0.1:<port>/exa.language_server_pb.LanguageServerService/SendAgentMessage
@@ -1143,7 +1172,7 @@ told the session cannot be woken until the peer updates.
 | a ring, whatever it answered, is followed by no delivery while the conversation stays idle | the state stays; the waker rings again after 15 s, 60 s, 240 s | still past the marker; delivered by the hook at the next model call |
 | 3 rings in a row with no delivery | `off`; the note gives the last ring's answer | delivered by the hook at the next model call, however that turn starts. `off` lasts until a restart with `spanreed agy` (G14) |
 | the status read fails, times out or returns an unknown value (G17) | `blind`; the note says why | rung without the idle check; only failed rings count; senders told not live |
-| the waker cannot take the record lock 3 cycles in a row | `blind`; the note says "record lock held" | as for `blind`; back when the lock is taken |
+| the waker cannot take the record lock 3 cycles in a row | `blind`; the note says "record lock held" | not rung and no ring counted while the lock is missing; back when the lock is taken |
 | `RUNNING` for 10 minutes with mail past the marker (G18) | `stalled`; the note gives the minutes | not rung; senders told not live; delivered at the turn's next model call |
 | the waker died, `agy` still running | `waker_dead`, overlaid on read (above), and so on peers too | shown at the next turn; restart with `spanreed agy` |
 | `agy` exited | the row is stale by pid; the waker deletes the record and token | as for any stopped session |
