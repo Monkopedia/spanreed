@@ -757,6 +757,61 @@ class TestReaderSurvivesABadFrame:
             assert link.note is not None
             assert "could not be processed and was DROPPED" in link.note
 
+    def test_a_torn_line_in_the_recipient_inbox_does_not_drop_a_msg_frame(
+        self, tmp_path: Path
+    ) -> None:
+        """#134: a line cut short (``store.py``'s module docstring) made the
+        delivery's dedup scan raise, so every cross-host message to that agent
+        was DROPPED while local sends to it still succeeded."""
+        store = StateStore(root=tmp_path / "local")
+        _register_live(store, "agent-local", "local")
+        with store.inbox_path("agent-local").open("a") as f:
+            f.write('{"msg_id":"msg-torn","from_ag')
+        store.send_message(from_agent="agent-other", to_agent="agent-local", body="glued")
+        peer_r, peer_w = os.pipe()
+        conn = Bridge(
+            os.fdopen(peer_r, "rb"),
+            io.BytesIO(),
+            "kaladin",
+            store,
+            poll_interval=0.05,
+            sync_interval=30,
+            recv_timeout=60,
+        )
+        with _running(conn), os.fdopen(peer_w, "wb") as peer:
+            peer.write((json.dumps({"kind": "hello", "host": "adolin"}) + "\n").encode())
+            peer.write(
+                (
+                    json.dumps(
+                        {
+                            "kind": "msg",
+                            "message": {
+                                "msg_id": "m1",
+                                "from_agent": "agent-r@adolin",
+                                "to_agent": "agent-local",
+                                "body": "across the bridge",
+                                "ts": "2026-01-01T00:00:00Z",
+                                "in_reply_to": None,
+                            },
+                        }
+                    )
+                    + "\n"
+                ).encode()
+            )
+            peer.flush()
+            _wait(
+                lambda: (
+                    "across the bridge" in store.inbox_path("agent-local").read_text()
+                    or (
+                        (link := store.read_peer_link("adolin")) is not None
+                        and link.note is not None
+                    )
+                )
+            )
+        link = store.read_peer_link("adolin")
+        assert link is None or link.note is None, link.note
+        assert "across the bridge" in store.inbox_path("agent-local").read_text()
+
     def test_an_unknown_frame_kind_is_ignored_and_leaves_no_note(self, tmp_path: Path) -> None:
         """A receiver must shrug at a `kind` it does not know.
 

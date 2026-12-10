@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import threading
@@ -415,6 +416,48 @@ class TestBridgePrimitives:
         store.append_message(self._msg("msg-dup"))
         store.append_message(self._msg("msg-dup"))
         assert len(store.recv_messages("agent-bob")) == 1
+
+    def _tear_inbox(self, store: StateStore) -> None:
+        """A good line, then a line cut short with no newline (#134).
+
+        ``store.py``'s module docstring names the causes: a full disk or a
+        writer killed mid-line. The next append is glued onto the cut line.
+        """
+        store.register_agent(name="bob", working_dir="/tmp", pid=os.getpid(), agent_id="agent-bob")
+        store.append_message(self._msg("msg-good"))
+        with store.inbox_path("agent-bob").open("a") as f:
+            f.write('{"msg_id":"msg-torn","from_ag')
+
+    def test_append_message_lands_past_a_torn_line(self, store: StateStore) -> None:
+        """#134: the dedup scan used to raise on the torn line, so the bridge
+        dropped every cross-host message to this agent."""
+        self._tear_inbox(store)
+        store.send_message(from_agent="agent-alice", to_agent="agent-bob", body="glued")
+        store.append_message(self._msg("msg-remote"))
+        lines = store.inbox_path("agent-bob").read_text().splitlines()
+        assert json.loads(lines[-1])["msg_id"] == "msg-remote"
+
+    def test_append_message_lands_past_a_line_torn_inside_a_character(
+        self, store: StateStore
+    ) -> None:
+        """A cut inside a multi-byte character leaves bytes that are not UTF-8."""
+        self._tear_inbox(store)
+        with store.inbox_path("agent-bob").open("ab") as f:
+            f.write("é".encode()[:1])
+        store.send_message(from_agent="agent-alice", to_agent="agent-bob", body="glued")
+        store.append_message(self._msg("msg-remote"))
+        lines = store.inbox_path("agent-bob").read_bytes().splitlines()
+        assert json.loads(lines[-1])["msg_id"] == "msg-remote"
+
+    def test_append_message_still_dedupes_past_a_torn_line(self, store: StateStore) -> None:
+        self._tear_inbox(store)
+        store.send_message(from_agent="agent-alice", to_agent="agent-bob", body="glued")
+        store.append_message(self._msg("msg-remote"))
+        store.append_message(self._msg("msg-remote"))
+        store.append_message(self._msg("msg-good"))
+        text = store.inbox_path("agent-bob").read_text()
+        assert text.count('"msg-remote"') == 1
+        assert text.count('"msg-good"') == 1
 
     def test_sync_remote_agents_mirrors_with_owner_pid(self, store: StateStore) -> None:
         remote = Agent(

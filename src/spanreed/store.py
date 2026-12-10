@@ -1210,13 +1210,39 @@ class StateStore:
         Idempotent by ``msg_id``: a message already present in the inbox is not
         appended again, so the bridge's at-least-once resend after a reconnect
         doesn't double-deliver.
+
+        The dedup scan reads only each line's ``msg_id`` and treats a line that
+        does not parse as having none, as :meth:`_inbox_end` does. A torn line
+        (module docstring) must not stop delivery: the bridge would drop every
+        cross-host message to this agent while local sends still land (#134).
         """
-        if any(existing.msg_id == msg.msg_id for existing in self.recv_messages(msg.to_agent)):
+        if msg.msg_id in self._inbox_msg_ids(msg.to_agent):
             return
         inbox = self.inbox_path(msg.to_agent)
         with open_private(inbox) as f:
             f.write(msg.model_dump_json() + "\n")
         self._wake_after_append(msg.to_agent)
+
+    def _inbox_msg_ids(self, agent_id: str) -> set[str]:
+        """The ``msg_id`` of every line of ``agent_id``'s inbox that has one.
+
+        A line that does not parse, such as a torn one, contributes nothing. A
+        line cut inside a multi-byte character is not valid UTF-8, so bytes that
+        do not decode are replaced rather than raised; only that line is affected.
+        """
+        inbox = self.inbox_path(agent_id)
+        if not inbox.exists():
+            return set()
+        ids: set[str] = set()
+        with inbox.open(encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    msg_id = json.loads(line).get("msg_id")
+                except (json.JSONDecodeError, AttributeError):
+                    continue
+                if isinstance(msg_id, str):
+                    ids.add(msg_id)
+        return ids
 
     def _wake_after_append(self, agent_id: str) -> None:
         """Wake ``agent_id`` if it is an asleep sleeper. **Every inbox writer calls this

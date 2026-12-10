@@ -147,6 +147,8 @@ One JSON message per line, append-only. Schema matches the `Message` Pydantic mo
 
 JSON keys match Python field names exactly (no aliasing) — `from` is reserved in Python, and the asymmetry of `from`/`to` ↔ `from_agent`/`to_agent` was an unnecessary footgun.
 
+A line can be **torn**: a writer killed mid-line or a disk that fills leaves a line with no trailing newline, and the next append is glued onto it (the causes are in `store.py`'s module docstring). Nothing repairs it. Readers differ in what they do with it, and the only one this section fixes is delivery: the bridge's `append_message` dedups by reading just each line's `msg_id`, and treats a line that does not parse (including one that is not valid UTF-8) as having none, so a torn line never stops a cross-host message from landing ([#134](https://github.com/Monkopedia/spanreed/issues/134)). The cost is that a message glued onto a torn line is not seen by the dedup, so a resend of it is appended again; it is then the first readable copy. What `recv_messages` and `wait_for_reply` should do with such a line is open (see [`open-questions.md`](open-questions.md)); today they raise.
+
 ### `cursors/<session_id>`
 
 Plain text file containing the last-delivered `msg_id` for this session. Used on session restart to replay any messages that arrived while the session was down.
@@ -550,7 +552,7 @@ The pipe carries newline-delimited JSON frames, each with a `kind`:
 {"kind": "sleeper-op-result", "request_id": "<32 hex>", "outcome": "<outcome>", "exit": 0, "stdout": "...", "stderr": "...", "records": null}
 ```
 
-- `msg` — a forwarded bus message. The receiving bridge appends `message` verbatim to `inboxes/<message.to_agent>.jsonl`, **provided `message.to_agent` is a legal id** (see Agent id syntax). A frame whose `to_agent` is not — e.g. `../../x` — is refused and logged, and the reader carries on with the next frame; before #12 it was written wherever the path pointed, including outside the state root.
+- `msg` — a forwarded bus message. The receiving bridge appends `message` verbatim to `inboxes/<message.to_agent>.jsonl`, unless a line there already carries its `msg_id` (a torn line in that inbox does not stop this; see the inbox format above), **provided `message.to_agent` is a legal id** (see Agent id syntax). A frame whose `to_agent` is not — e.g. `../../x` — is refused and logged, and the reader carries on with the next frame; before #12 it was written wherever the path pointed, including outside the state root.
 - `registry` — the sender's current set of live local agents (bare ids, home = sender). The receiver mirrors them per "Mirrored registry entries" above. Sent immediately after the handshake, on every sync tick, and on demand in answer to a `registry-request`.
 
   `local_rows` and `stale_local_rows` are the counts **behind** the list: how many bare local rows the sender's registry held, and how many of those it judged stale and therefore withheld. Without them an empty `agents` list is indistinguishable on the receiving end from a peer that never answered, and those two faults have different remedies (fix the peer's agents vs. fix the bridge). Both are **optional** — a peer predating them omits them, and the receiver records `null`, which means "cannot tell" rather than zero.
