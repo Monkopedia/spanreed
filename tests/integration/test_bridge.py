@@ -527,8 +527,10 @@ class TestBidirectionalRegistrySync:
         _register_live(store_a, "agent-alice", "alice")
         _register_live(store_b, "agent-bob", "bob")
         with _running(bridge_a, bridge_b):
-            _wait(lambda: any(a.agent_id == "agent-bob@hostB" for a in store_a.list_agents()))
-            _wait(lambda: any(a.agent_id == "agent-alice@hostA" for a in store_b.list_agents()))
+            # Wait for the sync stats themselves, not for the mirrored agents:
+            # the bridge mirrors the agents first and persists the link's stats
+            # after, so the agents can be visible while the stats are not (#142).
+            _wait(lambda: _synced(store_a, "hostB") and _synced(store_b, "hostA"))
             link_a = store_a.read_peer_link("hostB")
             link_b = store_b.read_peer_link("hostA")
             assert link_a is not None and link_b is not None
