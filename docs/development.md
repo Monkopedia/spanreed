@@ -41,6 +41,8 @@ The experiments are the original validation scaffolds from the design phase; the
 - `tests/integration/` — spin up the MCP server and exercise tools against it.
 - End-to-end with real Claude Code stays manual for now; the experiments serve as the smoke test.
 
+No test may use the default state root, which on a developer's machine is the live bus in `~/.claude/spanreed`. Use the `store` or `state_root` fixture, or set `SPANREED_STATE_ROOT` yourself. An autouse fixture in `tests/conftest.py` (`no_default_state_root`) points the default at a trap directory and fails any test that resolves it or writes there, a child process included.
+
 Pytest is configured with `asyncio_mode = "auto"`, so `async def test_*` functions just work.
 
 ## CI
