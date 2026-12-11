@@ -40,7 +40,8 @@ The experiments are the original validation scaffolds from the design phase; the
 
 - `tests/unit/`        — isolated logic (protocol types, store I/O against tmp paths).
 - `tests/integration/` — spin up the MCP server and exercise tools against it.
-- End-to-end with real Claude Code stays manual for now; the experiments serve as the smoke test.
+- `tests/live/`        — the live suite: real Claude Code, agy and Codex against their real
+  models. Not collected by `make test`/`make check`; see "Live tests" below.
 
 No test may use the default state root, which on a developer's machine is the live bus in `~/.claude/spanreed`. Use the `store` or `state_root` fixture, or set `SPANREED_STATE_ROOT` yourself. An autouse fixture in `tests/conftest.py` (`no_default_state_root`) points the default at a trap directory and fails any test that resolves it or writes there, a child process included.
 
@@ -49,6 +50,83 @@ Pytest is configured with `asyncio_mode = "auto"`, so `async def test_*` functio
 ## CI
 
 GitHub Actions runs `ruff format --check`, `ruff check`, `pyright`, and `pytest` on every push to main and every PR. Local `make check` should match what CI does.
+
+## Live tests
+
+`tests/live/` drives the real CLIs against their real models (#157). Every run
+costs money, so it never runs on a PR or a branch push, and `make check` never
+collects it (`tests/conftest.py` ignores the directory unless `SPANREED_LIVE=1`).
+
+| File | What it covers | Needs |
+|---|---|---|
+| `test_claude.py` | A real interactive `claude` in tmux with the plugin from this checkout: SessionStart registers it, mail to the idle session wakes it through the inbox Monitor, and it replies, threaded. A sleeper: `create --trust`, woken by mail, replies, `sleeper sleep`, woken again into the same conversation, replies, sleeps on its idle timeout, `retire`. | `ANTHROPIC_API_KEY`, `claude`, `tmux` |
+| `test_conjoin.py` | Two state roots joined by a real `conjoin` over real `ssh` to an unprivileged `sshd` on localhost. Mail both ways with no model; then `sleeper create/list/sleep/wake/retire --host` from A on B (with `remote-access on` answered at a pseudo-terminal), and mail from A waking B's sleeper, whose reply comes back over the bridge. | `ssh`, `sshd`; the second test also Claude |
+| `test_agy.py` | `spanreed agy --doctor`; then one `spanreed agy` session with the plugin installed by `agy plugin install`, and both G3 cases: mail during a turn's tool call is announced by a later call of that turn (`invocationNum` > 0) and committed, and mail to the idle session is rung by the waker and committed. Both get a reply over the bus. | `GEMINI_API_KEY`, `agy`, `tmux` |
+| `test_codex.py` | One worker per mode, mail in, one turn, a threaded reply out, and five probes whose effects the test checks itself: a write inside `--cwd`, a write outside it and a request to a local HTTP server (both unescalated), an escalated write, and an `apply_patch` outside. `ask` (answered "n" at a pseudo-terminal): nothing gets out. `auto`: nothing gets out without a logged approval, and the escalation is approved, logged as a possible sandbox escape, and runs outside (owner decision, 2026-12-10, #162). `full`: unconfined, and nothing is asked. After each turn the worker's registry status reads `idle`. | `OPENAI_API_KEY`, `codex` |
+
+A test whose key or CLI (or, for `test_conjoin.py`, `sshd`) is missing skips and
+says which. With `SPANREED_LIVE_REQUIRE=1`, which the live workflow sets, it fails
+instead: pytest counts a skip as success, so in the release job a missing secret
+would otherwise let `publish` go ahead untested.
+
+**Models.** The cheapest that still does the work, with the fewest turns:
+Claude `haiku`, agy `gemini-3.6-flash-low`, Codex `gpt-6-luna` at effort `low`.
+Each can be overridden (`SPANREED_LIVE_CLAUDE_MODEL`, `SPANREED_LIVE_AGY_MODEL`,
+`SPANREED_LIVE_CODEX_MODEL`, `SPANREED_LIVE_CODEX_EFFORT`) when one is retired.
+The run ends with a usage summary per service (tokens, model calls, turns), also
+written to `usage.json` in `$SPANREED_LIVE_ARTIFACTS` when that is set. agy's
+numbers are read from its undocumented conversation store and are an estimate.
+
+**Running it locally.** `make live`, with the keys exported. The suite writes to
+`$HOME` (Claude Code's settings and plugins, `~/.claude.json`, `~/.gemini`,
+`~/.codex`, `~/.ssh/config`), and a woken sleeper's Claude Code takes HOME from the
+password database, not the environment. So off a disposable machine
+`tests/live/run.sh` runs the suite inside bubblewrap, with a scratch directory
+mounted over `$HOME` and its own tmux socket directory (with `TMUX` and
+`TMUX_TMPDIR` unset, so tmux cannot reach a server outside it), and refuses
+without `bwrap`.
+`SPANREED_LIVE_DISPOSABLE_HOME=1` runs it directly; set it only where HOME can be
+lost. `PYTEST_ARGS` passes arguments through, e.g.
+`make live PYTEST_ARGS="-v tests/live/test_codex.py"`.
+
+How the suite sets each CLI up, on a fresh HOME:
+- **Claude Code** gets its key through `apiKeyHelper` reading a 0600 file, not the
+  environment (a sleeper's environment is an allowlist without it, and an
+  interactive session given `ANTHROPIC_API_KEY` stops to ask about it).
+  Onboarding is marked done in `~/.claude.json`, sessions run in `dontAsk` mode
+  with the spanreed MCP tools allowed, and the plugin is installed from the
+  checkout with `claude plugin marketplace add` and `claude plugin install`.
+- **agy** gets `modelProvider: gemini`, the test's folder in `trustedWorkspaces`,
+  and its first-run screens marked seen (`cache/onboarding.json`, the file a
+  person's completed onboarding leaves), since nothing in a detached pane can
+  click through them. The key reaches it from a 0600 file read in the pane's shell.
+- **Codex** is logged in with `codex login --with-api-key` under `~/.codex`.
+
+No key is put on a command line or printed. Every child starts from an
+environment with the three keys removed, and each reaches its CLI only as above.
+
+**In CI.** `.github/workflows/live.yml` installs `claude` (npm
+`@anthropic-ai/claude-code`), `codex` (npm `@openai/codex`) and `agy` (its official
+installer), logs each version, and runs `make live` in a job with
+`environment: live-tests`, `contents: read`, a 45-minute timeout and
+`SPANREED_LIVE_REQUIRE=1`. The CLIs are installed unpinned, at their latest
+versions, so a vendor release that breaks the bus shows up here; the cost is that
+whatever they install runs in the step that holds all three keys. Pinning them is
+the owner's call. It runs:
+- in the release workflow, as the `live` job after `check`; `publish` needs both,
+  so a failing live test blocks the PyPI upload;
+- by hand, with "Run workflow" (`workflow_dispatch`). The `live-tests`
+  environment, which holds `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and
+  `OPENAI_API_KEY`, admits only `main` and `v*` tags. A dispatch from any other
+  branch is refused by that policy before the job starts, so it cannot read the
+  keys: a branch is tested live only after it merges.
+
+On the runner the job also lets unprivileged user namespaces through AppArmor
+(Codex's Linux sandbox uses them) and installs `openssh-server` and `tmux`.
+Before anything is uploaded, `tests/live/leak_guard.py` scans the logs to upload
+and the suite's temp tree for the three key values and for anything shaped like
+one of those keys, and fails the job on a find; the logs are uploaded only if it
+passed.
 
 ## Releasing
 
@@ -69,12 +147,14 @@ plugin version and reports "up to date" — it never re-pulls the plugin files.
 A unit test (`test_plugin_version_matches_pyproject`) and the release workflow
 both assert these match, so a half-bump fails `make check` / the tagged build.
 
-The release workflow has two jobs. `check` runs the version-sync assertion and
+The release workflow has three jobs. `check` runs the version-sync assertion and
 the same checks as CI (`ruff format --check`, `ruff check`, `pyright`, `pytest`)
-with read-only permissions. `publish` needs `check`, and only it holds the `pypi`
-environment and the `id-token: write` permission it uses to build and publish.
-A tag on a commit with failing checks therefore never reaches PyPI, and the
-checks never run with the ability to mint a PyPI token.
+with read-only permissions. `live` runs the live suite (see "Live tests") after
+`check`, with read-only permissions and the `live-tests` environment's keys.
+`publish` needs both, and only it holds the `pypi` environment and the
+`id-token: write` permission it uses to build and publish. A tag on a commit with
+failing checks or failing live tests therefore never reaches PyPI, and neither the
+checks nor the live tests run with the ability to mint a PyPI token.
 
 To cut a release:
 
