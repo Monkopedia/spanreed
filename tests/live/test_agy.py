@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -42,6 +43,14 @@ def test_doctor_passes(bus: Bus) -> None:
         ["spanreed", "agy", "--doctor"], env=env, capture_output=True, text=True, timeout=180
     )
     harness.keep("agy-doctor.txt", done.stdout + done.stderr)
+    # Each platform check by name, so a check that silently stopped running fails
+    # here too. On macOS these are the first real measurements of the lsof and
+    # sysctl forms, which were only unit-tested against canned output.
+    passed = {
+        line.split(":")[0][7:] for line in done.stdout.splitlines() if line.startswith("[pass] ")
+    }
+    missing = {"lock_table", "liveness", "hook_start", "stat", "ports"} - passed
+    assert not missing, f"not passed: {sorted(missing)}\n{done.stdout}{done.stderr}"
     assert done.returncode == 0, done.stdout + done.stderr
 
 
@@ -109,8 +118,38 @@ def session(bus: Bus, tmux: Tmux, tmp_path: Path, agy_home: Path) -> Iterator[Re
         harness.keep("agy-waker.log", watch.log())
         harness.keep("agy-records.json", json.dumps(watch.seen, indent=1, default=str))
         harness.keep_file("agy-hook-trace.log", trace)
+        harness.keep("agy-platform.txt", platform_reads(watch.seen))
         for log in sorted((Path.home() / ".gemini" / "antigravity-cli" / "log").glob("*.log")):
             harness.keep_file(f"agy-cli-{log.name}", log)
+
+
+def platform_reads(seen: list[dict[str, Any]]) -> str:
+    """The raw platform reads the waker and hooks rely on, for the session's agy
+    pid, as this machine answers them: what to compare against when a read
+    disagrees with what the design expected (macOS's forms especially)."""
+    pid = next((r["pid"] for r in reversed(seen) if r.get("pid")), None)
+    if pid is None:
+        return "no session record was seen\n"
+    presence = Path.home() / ".gemini" / "antigravity-cli" / "presence"
+    locks = sorted(str(p) for p in presence.glob("*.lock")) if presence.is_dir() else []
+    if sys.platform == "darwin":
+        # With no file named, lsof lists every open file: name the locks or skip it.
+        by_lock = [["lsof", "-b", "-F", "pfln", "--", *locks], ["lsof", "-F", "pfln", "--", *locks]]
+        commands = [
+            *(by_lock if locks else []),
+            ["lsof", "-b", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"],
+            ["ps", "-o", "pid,ppid,lstart,stat,args", "-p", str(pid)],
+        ]
+    else:
+        commands = [["grep", "-w", str(pid), "/proc/locks"], ["ls", "-li", str(presence)]]
+    out = [f"agy pid {pid}; presence locks {locks}"]
+    for argv in commands:
+        try:
+            done = harness.subprocess.run(argv, capture_output=True, text=True, timeout=10)
+            out.append(f"$ {' '.join(argv)}  (exit {done.returncode})\n{done.stdout}{done.stderr}")
+        except (OSError, harness.subprocess.TimeoutExpired) as exc:
+            out.append(f"$ {' '.join(argv)}  ({exc})")
+    return "\n".join(out) + "\n"
 
 
 def trace_spanreed(directory: Path, trace: Path) -> Path:
@@ -126,8 +165,8 @@ def trace_spanreed(directory: Path, trace: Path) -> Path:
         wrapper = directory / name
         wrapper.write_text(
             "#!/bin/sh\n"
-            f'{{ echo "$(date -u +%T.%N) {name} pid=$$ ppid=$PPID'
-            ' parent=$(tr "\\0" " " < /proc/$PPID/cmdline 2>/dev/null)'
+            f'{{ echo "$(date -u +%T.%N | sed "s/[.]N$//") {name} pid=$$ ppid=$PPID'
+            " parent=$(ps -o args= -p $PPID 2>/dev/null)"
             " session=${SPANREED_AGY_SESSION:-unset} root=${SPANREED_STATE_ROOT:-unset}"
             ' args=$*"; }'
             f" >> {trace}\n"
