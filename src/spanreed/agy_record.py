@@ -74,7 +74,10 @@ class AgyRecord(BaseModel):
     announced_through: str | None = None
     reannounce_checked: str | None = None
     """The ``announced_through`` value whose unread check is done: re-announced once,
-    or found read, at the first call of a turn (G19). Written only by the hooks."""
+    or found read, at the first call of a turn (G19). It is also the floor below which
+    no reminder lists anything. The launcher sets it to the launch point (``""`` for
+    an empty inbox); after that only the hooks write it. ``None`` is a record from
+    before this field."""
     notice_pending: NoticePending | None = None
     inbox_size_seen: InboxSeen | None = None
     rings_undelivered: int = 0

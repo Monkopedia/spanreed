@@ -381,9 +381,10 @@ def pre_invocation(ctx: Context, event: Event) -> str:
 
             # G19: at a turn's first call, mail announced earlier but never fetched
             # is shown once more (architecture.md, "Re-announcing unread mail").
-            unread = _unread_announced(ctx, record, event)
-            if unread is not None:
-                return _announce(ctx, record, event, unread, reannounce=True)
+            reminder = _unread_announced(ctx, record, event)
+            if reminder is not None:
+                unread, since = reminder
+                return _announce(ctx, record, event, unread, reminder_since=since)
 
             # Invariant 3: skip only when nothing is pending and the inbox has not
             # grown since the read that brought the marker to inbox_size_seen.
@@ -410,16 +411,51 @@ def pre_invocation(ctx: Context, event: Event) -> str:
                 _write(ctx, record, empty_fast_first=read.seen is None)
                 _after_write_fast(ctx, record)
                 return EMPTY
-            return _announce(ctx, record, event, read, reannounce=False)
+            return _announce(ctx, record, event, read)
     except LockTimeout:
         return EMPTY
 
 
-def _unread_announced(ctx: Context, record: AgyRecord, event: Event) -> InboxRead | None:
-    """At ``invocationNum`` 0, the lines past the session's read marker if they still
-    include ``announced_through``: mail the model was told about and never fetched.
-    Otherwise ``None``, and when the check could answer, it is marked done so it is
-    made once per announced marker (G19). Never rings: only the hooks call this."""
+INBOX_START = ""
+"""``reannounce_checked`` for a session launched with an empty inbox: every line
+is after the launch point. ``None`` instead means a record from before G19, whose
+launch point is unknown, so nothing older than its marker is ever re-listed."""
+
+
+def _reminder(ctx: Context, record: AgyRecord) -> tuple[InboxRead, str] | None:
+    """The unread lines a reminder would list, and the ``since_msg_id`` for them, or
+    ``None`` if the announced mail has been read or the check cannot tell.
+
+    The floor is the later of the read marker and ``reannounce_checked`` (the last
+    marker already checked, or the launch point). Nothing at or before it is listed,
+    so each message is reminded at most once, and pre-launch mail never. A read
+    marker that is missing, corrupt or from another inbox is not in the inbox and
+    is ignored; a ``reannounce_checked`` not in the inbox (rewritten, or ``None``
+    from an upgraded record) cannot place the floor, so there is no reminder."""
+    s = ctx.session
+    full = read_past(s.inbox, None)
+    index = {line.msg_id: i for i, line in enumerate(full.lines)}
+    checked = record.reannounce_checked
+    if checked is None:
+        return None
+    floor = -1 if checked == INBOX_START else index.get(checked)
+    announced = index.get(record.announced_through or "")
+    if floor is None or announced is None:
+        return None
+    read_marker = s.agy_dir.read_read_marker(s.pid)
+    floor = max(floor, index.get(read_marker or "", -1))
+    if announced <= floor:
+        return None
+    unread = InboxRead(lines=full.lines[floor + 1 :], seen=full.seen, marker_found=True)
+    return unread, full.lines[floor].msg_id if floor >= 0 else ""
+
+
+def _unread_announced(
+    ctx: Context, record: AgyRecord, event: Event
+) -> tuple[InboxRead, str] | None:
+    """At ``invocationNum`` 0, the reminder for mail the model was told about and
+    never fetched (G19). Otherwise ``None``, and the check is marked done so it is
+    made once per announced marker. Never rings: only the hooks call this."""
     if not (
         event.name == "PreInvocation"
         and event.invocation_num == 0
@@ -427,46 +463,47 @@ def _unread_announced(ctx: Context, record: AgyRecord, event: Event) -> InboxRea
         and reannounce_may_be_due(record)
     ):
         return None
-    s = ctx.session
-    read = read_past(s.inbox, s.agy_dir.read_read_marker(s.pid))
-    if any(line.msg_id == record.announced_through for line in read.lines):
-        return read
-    # Read since, or the announced line is gone from a rewritten inbox: done.
+    reminder = _reminder(ctx, record)
+    if reminder is not None:
+        return reminder
     record.reannounce_checked = record.announced_through
     _write(ctx, record, empty_fast_first=False)
     return None
 
 
 def _mark_checked_if_read(ctx: Context, record: AgyRecord) -> None:
-    """If the announced mail has been fetched already, its unread check is done, so
-    ``.fast`` can be written again. Usually true by the call after the notice."""
-    if not reannounce_may_be_due(record):
-        return
-    s = ctx.session
-    read = read_past(s.inbox, s.agy_dir.read_read_marker(s.pid))
-    if not any(line.msg_id == record.announced_through for line in read.lines):
+    """If the announced mail has been fetched already (or the check cannot tell), its
+    check is done, so ``.fast`` can be written again. Usually by the call after the
+    notice."""
+    if reannounce_may_be_due(record) and _reminder(ctx, record) is None:
         record.reannounce_checked = record.announced_through
 
 
 def _announce(
-    ctx: Context, record: AgyRecord, event: Event, read: InboxRead, *, reannounce: bool
+    ctx: Context,
+    record: AgyRecord,
+    event: Event,
+    read: InboxRead,
+    *,
+    reminder_since: str | None = None,
 ) -> str:
-    """Steps 6 to 8 for the lines in ``read``. A re-announcement lists the unread
-    lines from the read marker on, and records its check as done in step 8's
-    write, so a turn whose notice is recorded never shows it again."""
+    """Steps 6 to 8 for the lines in ``read``. A reminder (``reminder_since`` set; ``""``
+    for the inbox's start) lists the lines past its floor, and records its check
+    as done in step 8's write, so a turn whose notice is recorded never shows it
+    again."""
     s = ctx.session
+    reannounce = reminder_since is not None
     # Step 6.
     if ctx.clock.passed():
         return EMPTY
     # Step 7.
-    since = record.announced_through
-    if reannounce:
-        since = s.agy_dir.read_read_marker(s.pid) if read.marker_found else None
+    since = (reminder_since or None) if reannounce else record.announced_through
     text = notice_text(record.agent_id, read.lines, since, s.agy_dir.path.parent)
     if reannounce:
         text = (
-            f"spanreed: reminder, {record.announced_through} and the mail before it were "
-            "announced earlier but not yet read with recv_messages.\n" + text
+            f"spanreed: reminder: the mail through {record.announced_through} was announced "
+            "earlier and has not been read with recv_messages; anything listed after "
+            f"{record.announced_through} is new.\n" + text
         )
     elif not read.marker_found:
         text += (

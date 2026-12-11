@@ -286,7 +286,7 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   "conversation_seen_at": "2026-12-10T19:58:03Z",
   "conversation_seen_by": "SessionStart",
   "announced_through": "<msg_id or null>",
-  "reannounce_checked": "<msg_id or null>",
+  "reannounce_checked": "<msg_id, \"\" or null>",
   "notice_pending": {"through": "<msg_id>", "invocation_num": 3,
                      "conversation_id": "b9433e85-5a8e-420a-9036-db1f736bf839"},
   "inbox_size_seen": {"offset": 48213, "inode": 1835121},
@@ -328,12 +328,15 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   `agy/<pid>.read`, which only the session's MCP server writes, holds the last `msg_id`
   `recv_messages` returned to that agent (in an `agy` session, under the G12 parent rule, for
   its own `agent_id` only). It is done once that marker is at or past `announced_through`, or
-  when the first PreInvocation (`invocationNum` 0) of a turn finds it still behind and shows
-  the unread lines again, once, as a reminder notice that is otherwise an ordinary notice:
-  pending, then committed or rolled back. Only the hooks write it. The launcher sets it to the
-  same value as `announced_through`, so pre-launch mail is never re-announced. While
-  `announced_through` differs from it, `.fast` is not written, so every event takes the Python
-  path. Nothing rings for it.
+  when the first PreInvocation (`invocationNum` 0) of a turn finds it still behind and shows a
+  reminder: an ordinary notice (pending, then committed or rolled back) listing only the lines
+  past the later of the read marker and `reannounce_checked`, with that as its `since_msg_id`.
+  So each message is re-announced at most once. The launcher sets it to the launch point: the
+  same value as `announced_through`, or `""` when the inbox was empty, so pre-launch mail is
+  never listed. A read marker not in the inbox is ignored; a `reannounce_checked` not in the
+  inbox, or `null` (a record from before this field), cannot place the floor, so that check is
+  marked done with no reminder. Only the hooks write it. While `announced_through` differs from
+  it, `.fast` is not written, so every event takes the Python path. Nothing rings for it.
 - `notice_pending` is the notice the PreInvocation hook last injected and has not yet seen run:
   its last line (`through`), its call's `invocation_num`, and the `conversation_id` it went to.
   The hook records it only after it has printed and flushed the notice, and only while its 3 s
@@ -394,7 +397,7 @@ it.
 **Hooks** (built, #140 stage 2). The plugin's `hooks.json` runs `exec spanreed agy-hook session-start|stop` and, for
 PreInvocation, `exec ./pre-invocation.sh`, a POSIX `sh` shim that reads `agy/<pid>.fast` and either prints `{}` or `exec`s
 `spanreed agy-hook pre-invocation` (G16). Each command starts with `exec`, so the hook's parent is `agy` whatever `/bin/sh` is. Each reads `agy`'s hook JSON on stdin and writes `{}` or
-`{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}` to stdout. The notice text, and the waker's doorbell, end with "If you don't already know how to handle inbound bus messages, read the policy at `<state_root>/disposition-policy.md`, then act on it.", with the state root spelled out. A re-announcement (G19, #171) is the same notice for the lines past the session's read marker, starting "spanreed: reminder, <announced_through> and the mail before it were announced earlier but not yet read with recv_messages." A SessionStart
+`{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}` to stdout. The notice text, and the waker's doorbell, end with "If you don't already know how to handle inbound bus messages, read the policy at `<state_root>/disposition-policy.md`, then act on it.", with the state root spelled out. A reminder (G19, #171) is the same notice for the lines past its floor (see `reannounce_checked`), starting "spanreed: reminder: the mail through <announced_through> was announced earlier and has not been read with recv_messages; anything listed after <announced_through> is new." A SessionStart
 that finds no session writes `{"injectSteps": [{"errorMessage": {"userMessage": "..."}}]}`
 instead, a line for the person that the model does not read. `agy` parses that
 output strictly (protojson), so no other key may appear.

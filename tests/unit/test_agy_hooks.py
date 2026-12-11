@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import random
+import re
 import shutil
 import subprocess
 import sys
@@ -37,7 +39,8 @@ class Bus:
         self.unreadable = False
         monkeypatch.setenv("SPANREED_AGY_SESSION", str(SESSION_PID))
         monkeypatch.setenv("SPANREED_STATE_ROOT", str(root))
-        self.put(make_record(SESSION_PID, agent_id=AGENT))
+        # As the launcher writes it for an empty inbox: every line is after launch.
+        self.put(make_record(SESSION_PID, agent_id=AGENT, reannounce_checked=""))
         self.n = 0
 
     def put(self, record: AgyRecord) -> None:
@@ -348,7 +351,7 @@ class TestReannounce:
         assert bus.fast() == "", "the shim must not skip while the check is due"
         bus.stop("NO_TOOL_CALL")
         text = notice(bus.pre(0))
-        assert text.startswith(f"spanreed: reminder, {m}") and f"{m} from" in text
+        assert text.startswith(f"spanreed: reminder: the mail through {m} ") and f"{m} from" in text
         rec = bus.record
         assert rec.reannounce_checked == m and rec.announced_through == m
         assert rec.notice_pending is not None and rec.notice_pending.through == m
@@ -360,7 +363,7 @@ class TestReannounce:
     def test_only_the_first_call_of_a_turn_reannounces(self, bus: Bus) -> None:
         self._skipped_mid_turn(bus)
         assert bus.pre(2) == "{}"
-        assert bus.record.reannounce_checked is None
+        assert bus.record.reannounce_checked == ""
 
     def test_reannouncement_lists_new_mail_too(self, bus: Bus) -> None:
         m = self._skipped_mid_turn(bus)
@@ -399,8 +402,63 @@ class TestReannounce:
         m = self._skipped_mid_turn(bus)
         bus.stop("NO_TOOL_CALL")
         assert bus.pre(0, clock=Clock(age_at_start=3.5)) == "{}"
-        assert bus.record.reannounce_checked is None
-        assert notice(bus.pre(0)).startswith(f"spanreed: reminder, {m}")
+        assert bus.record.reannounce_checked == ""
+        assert notice(bus.pre(0)).startswith(f"spanreed: reminder: the mail through {m} ")
+
+    def test_each_message_is_reminded_once_not_once_per_new_mail(self, bus: Bus) -> None:
+        # Review 6299088357, defect 1: A was listed again with every new mail.
+        a = self._skipped_mid_turn(bus)
+        bus.stop("NO_TOOL_CALL")
+        assert f"{a} from" in notice(bus.pre(0))  # turn 2 reminds A
+        bus.stop("NO_TOOL_CALL")
+        b = bus.mail()
+        bus.pre(0)  # turn 3 announces B
+        bus.stop("NO_TOOL_CALL")
+        text = notice(bus.pre(0))  # turn 4 reminds B only
+        assert f"{b} from" in text and f"{a} from" not in text
+        assert f'since_msg_id="{a}"' in text
+
+    def _launched_after(self, bus: Bus, old: int) -> str:
+        """``old`` pre-launch lines, then a launch as the launcher writes it."""
+        last = ""
+        for _ in range(old):
+            last = bus.mail()
+        bus.put(
+            make_record(SESSION_PID, agent_id=AGENT).model_copy(
+                update={"announced_through": last, "reannounce_checked": last}
+            )
+        )
+        return last
+
+    @pytest.mark.parametrize("marker", [None, "garbage\x00", "msg-from-another-inbox"])
+    def test_no_usable_read_marker_never_lists_pre_launch_mail(
+        self, bus: Bus, marker: str | None
+    ) -> None:
+        # Review 6299088357, defect 2: no `.read` listed the whole inbox.
+        last = self._launched_after(bus, 3)
+        if marker is not None:
+            bus.dir.write_read_marker(SESSION_PID, marker)
+        bus.start()
+        new = bus.mail()
+        bus.pre(0)
+        bus.stop("NO_TOOL_CALL")
+        text = notice(bus.pre(0))
+        assert f"{new} from" in text and "msg-0001 from" not in text
+        assert text.count(" from agent-peer") == 1
+        assert f'since_msg_id="{last}"' in text
+
+    def test_an_upgraded_record_lists_nothing_old(self, bus: Bus) -> None:
+        # A session running at upgrade: no reannounce_checked, launch point unknown.
+        # Its first check takes the marker it finds as the launch point.
+        last = self._launched_after(bus, 2)
+        bus.put(bus.record.model_copy(update={"reannounce_checked": None}))
+        bus.start()
+        new = bus.mail()
+        bus.pre(0)
+        assert bus.record.reannounce_checked == last
+        bus.stop("NO_TOOL_CALL")
+        text = notice(bus.pre(0))
+        assert f"{new} from" in text and text.count(" from agent-peer") == 1
 
     def test_pre_launch_mail_is_never_reannounced(self, bus: Bus) -> None:
         old = bus.mail()
@@ -641,3 +699,79 @@ def test_every_hook_runs_as_a_child_of_agy(tmp_path: Path, command: str, shell: 
         check=True,
     )
     assert done.stdout == str(os.getpid())
+
+
+REMINDED = re.compile(r"^  - (msg-\d+) from", re.M)
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_no_message_is_reminded_twice(
+    seed: int, state_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Property (review 6299088357): across random sequences of mail, model calls,
+    commits and rollbacks, reads, /clear, late hooks and a corrupt ``.read``, every
+    message appears in at most one reminder, and pre-launch mail in none."""
+    rng = random.Random(seed)
+    bus = Bus(state_root, monkeypatch)
+    pre_launch = {bus.mail() for _ in range(rng.randint(0, 3))}
+    if pre_launch:
+        last = f"msg-{bus.n:04d}"
+        bus.put(
+            bus.record.model_copy(update={"announced_through": last, "reannounce_checked": last})
+        )
+    conv, other = CONV, OTHER
+    bus.start(conv)
+    inv = 0
+    reminded: dict[str, int] = {}
+    for _ in range(40):
+        op = rng.choice(
+            [
+                "mail",
+                "mail",
+                "call",
+                "call",
+                "turn",
+                "stop",
+                "cancel",
+                "read",
+                "clear",
+                "late",
+                "corrupt",
+            ]
+        )
+        out = ""
+        announced = None
+        if op == "mail":
+            bus.mail()
+        elif op == "call":
+            inv += 1
+            out = bus.pre(inv, conv=conv)
+        elif op == "turn":
+            inv = 0
+            announced = bus.record.announced_through
+            out = bus.pre(0, conv=conv)
+        elif op == "stop":
+            bus.stop("NO_TOOL_CALL", conv=conv)
+        elif op == "cancel":
+            bus.stop("USER_CANCELED", conv=conv)
+        elif op == "read" and bus.n:
+            bus.dir.write_read_marker(SESSION_PID, f"msg-{rng.randint(1, bus.n):04d}")
+        elif op == "clear":
+            conv, other = other, conv
+            bus.held = {conv}
+            bus.start(conv)
+            inv = 0
+        elif op == "late":
+            out = bus.pre(0, conv=conv, clock=Clock(age_at_start=3.5))
+        elif op == "corrupt":
+            bus.dir.write_read_marker(SESSION_PID, "\x00not a msg id")
+        if out and out != "{}":
+            text = notice(out)
+            if text.startswith("spanreed: reminder"):
+                # Re-announced: listed at or before the marker; later lines are new.
+                assert announced is not None, "a reminder outside a turn's first call"
+                for msg_id in REMINDED.findall(text):
+                    if msg_id <= announced:
+                        reminded[msg_id] = reminded.get(msg_id, 0) + 1
+    assert all(n == 1 for n in reminded.values()), reminded
+    assert not pre_launch & set(reminded), "pre-launch mail was reminded"

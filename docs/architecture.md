@@ -979,9 +979,10 @@ change to any rule below must keep all three.
    - **A broken hook** never commits, so its rings run out.
    - **A re-announcement adds no ring and no loop** (G19). The waker's ring rule counts only
      lines past `announced_through`, and announced mail is not past it, read or not. The hooks
-     show a reminder at most once per committed marker: `reannounce_checked` is set in the same
-     write that records the reminder, and a reminder never recorded is retried only at the next
-     turn's first call, which something other than the reminder must start.
+     re-announce a message at most once: `reannounce_checked` is set in the same write that
+     records the reminder, every later reminder lists only lines past it, and a reminder never
+     recorded is retried only at the next turn's first call, which something other than the
+     reminder must start.
    - The other states in which mail waits are not `on` either: `starting`, `no_conversation`,
      `held`, `blind`, `stalled`, `off` and `waker_dead`. A wake value a reader does not know
      counts as not live (protocol.md).
@@ -1155,13 +1156,26 @@ saw Gemini 3.6 Flash pass over a mid-turn notice and end the turn (findings.md, 
   PreInvocation with nothing new to announce marks it done if the read marker is at or past
   `announced_through` (usually by the call right after the notice, since the model fetches in
   between). If it is still behind at the **first call of the next turn** (`invocationNum` 0), that
-  call's notice lists every line past the read marker, with a reminder line, and its record write
-  (step 8) marks the check done. That notice is otherwise ordinary: pending, then committed or
-  rolled back.
-- **Once.** The check is done in step 8's write, so a later turn never shows it again, whether
-  the reminder is committed, rolled back or read. Only a reminder that was never recorded (a late
-  hook, step 6 or 8) is tried again at the next turn. New mail moves `announced_through`, which
-  starts a new check for that mail.
+  call's notice is a reminder, and its record write (step 8) marks the check done. The reminder
+  is otherwise an ordinary notice: pending, then committed or rolled back.
+- **What a reminder lists.** Only lines past a **floor**: the later of the read marker and
+  `reannounce_checked`, the marker already checked. The launcher sets `reannounce_checked` to the
+  launch point (the inbox's last line, or `""` for an empty inbox), so nothing from before the
+  launch is ever listed. The floor is also its `since_msg_id`. A read marker that is missing,
+  corrupt, or not a line of this inbox (from another inbox, or a reused pid's) is ignored. A
+  `reannounce_checked` that is not in the inbox (rewritten), or is `null` (a record from before
+  this rule, whose launch point is unknown), cannot place the floor, so that check is marked done
+  with no reminder, and the marker it finds becomes the floor for later checks. The reminder's
+  first line says which lines are re-announced (through `announced_through`) and that any after it
+  are new.
+- **Once per message.** The check is done in step 8's write, so a later turn never shows it again,
+  whether the reminder is committed, rolled back or read; and the next check's floor is at least
+  this `announced_through`, so no message at or before it is re-announced again. A line first
+  announced inside a reminder (past `announced_through`) may be re-announced once, later. Only a
+  reminder that was never recorded (a late hook, step 6 or 8) is tried again at the next turn. A
+  property test runs random sequences of mail, calls, commits and rollbacks, reads, `/clear`, late
+  hooks and a corrupt `.read`, and checks that no message is re-announced twice and no pre-launch
+  message ever.
 - **Never a ring.** The waker rings only for lines past `announced_through`. Announced but
   unread mail is not past it, so the reminder waits for the next turn the person or other mail
   starts.
