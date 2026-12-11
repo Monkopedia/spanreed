@@ -83,8 +83,13 @@ def session(bus: Bus, tmux: Tmux, tmp_path: Path, agy_home: Path) -> Iterator[Re
     work = tmp_path / "agy-work"
     work.mkdir()
     agy_trust(work)
+    trace = tmp_path / "hook-trace.log"
+    traced = trace_spanreed(tmp_path / "trace-bin", trace)
     # The key is read from its 0600 file inside the pane's shell: never an argument.
+    # PATH is set in the command, not with `tmux new-session -e`: tmux gives a new
+    # session the client's PATH, whatever -e says (measured, tmux 3.8).
     command = (
+        f"export PATH='{traced}':\"$PATH\"; "
         f'GEMINI_API_KEY="$(cat {agy_home})" exec spanreed agy --name {NAME} -- '
         f"--dangerously-skip-permissions --model {harness.AGY_MODEL}"
     )
@@ -103,6 +108,33 @@ def session(bus: Bus, tmux: Tmux, tmp_path: Path, agy_home: Path) -> Iterator[Re
         harness.keep("agy.pane.txt", tmux.capture("live-agy"))
         harness.keep("agy-waker.log", watch.log())
         harness.keep("agy-records.json", json.dumps(watch.seen, indent=1, default=str))
+        harness.keep_file("agy-hook-trace.log", trace)
+        for log in sorted((Path.home() / ".gemini" / "antigravity-cli" / "log").glob("*.log")):
+            harness.keep_file(f"agy-cli-{log.name}", log)
+
+
+def trace_spanreed(directory: Path, trace: Path) -> Path:
+    """``spanreed`` and ``spanreed-mcp`` first on the session's PATH, each of which
+    records who its parent is and what it was given, appends its stderr, then
+    execs the real one (same pid, so the parent check sees what it would have).
+    The hooks and the MCP server decide whether the session is on the bus from
+    their parent pid and SPANREED_AGY_SESSION (agy_hooks.find_session); this
+    shows both when they decide wrongly."""
+    directory.mkdir()
+    for name in ("spanreed", "spanreed-mcp"):
+        real = harness.require_cli(name)
+        wrapper = directory / name
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f'{{ echo "$(date -u +%T.%N) {name} pid=$$ ppid=$PPID'
+            ' parent=$(tr "\\0" " " < /proc/$PPID/cmdline 2>/dev/null)'
+            " session=${SPANREED_AGY_SESSION:-unset} root=${SPANREED_STATE_ROOT:-unset}"
+            ' args=$*"; }'
+            f" >> {trace}\n"
+            f'exec {real} "$@" 2>> {trace}\n'
+        )
+        wrapper.chmod(0o755)
+    return directory
 
 
 def committed(watch: RecordWatch, msg_id: str) -> bool:
@@ -114,10 +146,13 @@ def test_mail_is_delivered_mid_turn_and_after_the_last_call(
     bus: Bus, tmux: Tmux, session: RecordWatch
 ) -> None:
     # G3 (a), mid-turn. A foreground `sleep 20` holds the turn; mail is sent 10 s in.
+    # Without the second sentence, Gemini 3.6 Flash (low) often saw the notice and
+    # finished the turn without reading the mail (2 of 3 local runs, findings.md Test 20).
     tmux.keys(
         "live-agy",
         "Run the shell command 'sleep 20; echo finished' in the foreground, wait for it "
-        "to finish, then say done.",
+        "to finish, then say done. If spanreed bus mail arrives meanwhile, read it and do "
+        "what it asks before you finish.",
     )
     harness.wait_for(
         "the turn to start", lambda: (session.current() or {}).get("conversation_id"), 60, 0.5
