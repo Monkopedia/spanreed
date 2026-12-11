@@ -11,9 +11,11 @@ through Anthropic and no Remote Control.
 > the official Claude Code marketplace. Sleepers, cross-host messaging, Codex workers and
 > Antigravity sessions are newer and marked experimental below. A live test suite runs
 > real Claude Code, `codex` and `agy` sessions on Linux and macOS GitHub runners, and has
-> gated every release since 0.5.0. Its cross-host tests simulate two hosts on one machine,
-> two state roots joined by a real `conjoin` over a real `ssh`. No measured run between
-> two real machines is recorded yet ([details](#cross-host-experimental)).
+> gated every release since 0.5.0. Its cross-host tests simulate two hosts on one machine:
+> two state roots joined by a real `conjoin` over a real `ssh`. Messaging over `conjoin`
+> between real machines is in daily use but outside the automated suite; managing
+> sleepers on another machine (`--host`) has not yet been run between real machines
+> ([details](#cross-host-experimental)).
 
 Named after the [spanreed](https://stormlightarchive.fandom.com/wiki/Spanreed): a paired
 magical writing tool from the Stormlight Archive that transmits text across vast
@@ -42,7 +44,9 @@ How each kind takes part:
 
 Traffic is meant to be seen. A message is one JSON line in the recipient's inbox, and a
 Claude session gets that line verbatim as a Monitor event in its transcript. Output from
-a real run (two agents registered in a scratch state root):
+a real run (two agents registered with the CLI in a scratch state root, not live
+sessions; the `delivery` line is what a sender gets for any running Claude Code
+session):
 
 ```
 $ spanreed send --from agent-planner --to reviewer --body "Can you review the diff on branch fix-123?"
@@ -347,9 +351,11 @@ both ways, and a sleeper on the far "host" is created, listed, woken, slept and 
 with `--host` and answers mail over the bridge (findings.md, Tests 19 and 23). The mail
 there is between test agents and a sleeper (a real Claude Code session). Codex workers
 and `agy` sessions should work across a bridge by design, since the bridge writes into
-the same inbox each one reads, but that is untested. No
-measured run between two real machines is recorded, and `--host` has never been run
-between real hosts ([#86](https://github.com/Monkopedia/spanreed/issues/86)).
+the same inbox each one reads, but that is untested.
+Outside the suite, `conjoin` messaging between real machines (Linux to Linux, and from
+macOS) is in daily use; that use is where the #55 sync fault was reported (findings.md,
+the #55 incident). `--host` sleeper management has never been run between two real
+machines ([#86](https://github.com/Monkopedia/spanreed/issues/86)).
 Point-to-point only: no multi-hop routing or peer discovery. Design:
 [docs/architecture.md](docs/architecture.md#cross-host-the-ssh-bus-bridge).
 
