@@ -957,6 +957,45 @@ class TestIdleRead:
         assert entry.status == "working"
         assert "observed thread status active" in log_of(worker)
 
+    def test_the_real_thread_status_object_reaches_the_registry(
+        self, make_worker: MakeWorker, store: StateStore
+    ) -> None:
+        """codex-cli 0.176.0 sends ``status`` as a ThreadStatus object, not a
+        string. Reading only a string left every live transition unmapped
+        (findings.md, Test 18). The payloads are copied from that run."""
+        stub, worker = make_worker()
+        assert stub.wait_for(lambda: stub.conn is not None)
+
+        def status() -> str | None:
+            entry = next(a for a in store.list_agents() if a.agent_id == worker.config.agent_id)
+            return entry.status
+
+        stub.notify(
+            THREAD_STATUS_CHANGED,
+            {"threadId": "t", "status": {"type": "active", "activeFlags": ["waitingOnApproval"]}},
+        )
+        worker.poll_once()
+        assert status() == "working", "waiting on an approval is still working"
+        stub.notify(THREAD_STATUS_CHANGED, {"threadId": "t", "status": {"type": "idle"}})
+        worker.poll_once()
+        assert status() == "idle"
+        log = log_of(worker)
+        assert "observed thread status active" in log
+        assert "observed thread status idle" in log
+        assert "unmapped" not in log
+
+    def test_a_status_object_with_an_unknown_type_is_logged_not_guessed(
+        self, make_worker: MakeWorker, store: StateStore
+    ) -> None:
+        stub, worker = make_worker()
+        assert stub.wait_for(lambda: stub.conn is not None)
+        stub.notify(THREAD_STATUS_CHANGED, {"status": {"type": "systemError"}})
+        stub.notify(THREAD_STATUS_CHANGED, {"status": {"activeFlags": []}})
+        worker.poll_once()
+        entry = next(a for a in store.list_agents() if a.agent_id == worker.config.agent_id)
+        assert entry.status == "idle", "an unknown value must not move the registry"
+        assert log_of(worker).count("unmapped") == 2
+
     def test_rate_limits_between_turns_are_consumed_and_logged(
         self, make_worker: MakeWorker
     ) -> None:
