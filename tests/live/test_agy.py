@@ -123,6 +123,26 @@ def session(bus: Bus, tmux: Tmux, tmp_path: Path, agy_home: Path) -> Iterator[Re
             harness.keep_file(f"agy-cli-{log.name}", log)
 
 
+# A candidate macOS lock reader, measured but not used: fcntl(F_GETLK) asks the
+# kernel whether a write lock would conflict, without taking one. On Darwin an
+# flock lock should conflict and report pid -1 (flock locks have no owning pid),
+# so it could say "held" but not by whom. Darwin's struct flock is
+# {off_t l_start, off_t l_len, pid_t l_pid, short l_type, short l_whence}.
+GETLK = """
+import fcntl, os, struct, sys
+for path in sys.argv[1:]:
+    fd = os.open(path, os.O_RDWR)
+    try:
+        req = struct.pack("qqihh", 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        _, _, pid, kind, _ = struct.unpack("qqihh", fcntl.fcntl(fd, fcntl.F_GETLK, req))
+        print(path, "F_GETLK type", kind, "unlocked is", fcntl.F_UNLCK, "pid", pid)
+    except OSError as exc:
+        print(path, "F_GETLK failed:", exc)
+    finally:
+        os.close(fd)
+"""
+
+
 def platform_reads(seen: list[dict[str, Any]]) -> str:
     """The raw platform reads the waker and hooks rely on, for the session's agy
     pid, as this machine answers them: what to compare against when a read
@@ -139,6 +159,7 @@ def platform_reads(seen: list[dict[str, Any]]) -> str:
             *(by_lock if locks else []),
             ["lsof", "-b", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"],
             ["ps", "-o", "pid,ppid,lstart,stat,args", "-p", str(pid)],
+            [sys.executable, "-c", GETLK, *locks],
         ]
     else:
         commands = [["grep", "-w", str(pid), "/proc/locks"], ["ls", "-li", str(presence)]]
