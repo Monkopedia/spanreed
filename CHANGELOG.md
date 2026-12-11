@@ -1,5 +1,141 @@
 # Changelog
 
+## 0.5.0
+
+**Upgrading:** update the package and the Claude Code plugin on every host, as for 0.4.2
+(`uv tool upgrade spanreed-bus`, then `/plugin update spanreed@spanreed` inside Claude Code).
+Then restart anything long-running that spanreed started, so it runs the new code: each
+`conjoin`, and each Codex worker. Managing a peer's sleepers with `--host` needs 0.5.0 at both
+ends of the `conjoin`, a `conjoin` started by 0.5.0, and `spanreed sleeper remote-access on` run
+on the managed host; it is off until then. To put Antigravity CLI sessions on the bus, install
+the new `agy` plugin from a clone of this repository, as the README's "Antigravity sessions"
+section shows (`agy plugin install spanreed/plugins/spanreed-agy`), check the machine with
+`spanreed agy --doctor`, and start sessions with `spanreed agy`, not plain `agy`. Its version
+moves with the package's, like the Claude Code plugin's. Nothing else needs to change: sleepers,
+Codex workers and conjoin links set up under 0.4.x keep working.
+
+### Antigravity (agy) sessions on the bus
+
+An interactive Antigravity CLI session can now join the bus the way a Claude session does:
+registered, using the bus's MCP tools, and **woken when mail arrives while it is idle**. (#140;
+design #147; built in #155, #156, #158)
+
+```bash
+spanreed agy --doctor                 # check the machine; makes no model call
+spanreed agy --name helper            # agent-helper; arguments after -- go to agy
+```
+
+- **Mail is announced inside the session.** The plugin's PreInvocation hook names the senders
+  and message ids at the session's next model call, and the agent reads the bodies with the
+  spanreed MCP tools. Mail counts as announced only once a later event shows that model call
+  ran. A short shell shim skips Python on calls where the inbox has not grown.
+- **An idle session is rung.** A waker process per session rings an idle conversation with a
+  doorbell that starts a turn, backing off (15, 60, 240 s) and turning the wake off after three
+  rings that delivered nothing.
+- **Senders are told the truth.** `spanreed list` shows each session's `agy wake` state; only
+  `on` and `on_untested` mean it will be woken, and a send to a session that will not be woken
+  says so. A dead waker reads as `waker_dead`.
+- **Every notice ends with a pointer to the disposition policy**, as a Claude Monitor event
+  does, and `spanreed agy` writes the policy file so the pointer resolves. (#168)
+- **Unread mail is announced once more**, at the next turn's first model call, if the agent
+  still has not read it. Each message is reminded at most once, and never mail from before the
+  launch. (#171, #172)
+- **`spanreed agy --doctor`** runs the launch checks on demand: against a throwaway `agy` with no
+  prompt, or against a running session with `--pid`. It names each plugin and platform check
+  with pass or fail; an `agy` version spanreed has not been tested against is a warning, not a
+  failure. A check that crashes fails under its own name rather than hiding the rest. (#158,
+  #170)
+- **Linux and macOS.** On macOS the platform reads use `lsof`, `sysctl` and, for agy's presence
+  locks, `fcntl(F_GETLK)` plus `lsof`'s list of openers, since macOS's `lsof` cannot see an
+  `flock`. Any read that cannot answer fails safe: the wake is off, or not live, with the check
+  named, and mail is still announced at the next turn. (#169, #170, #171, #172)
+- **Hooks work under any `/bin/sh`.** Each hook is `exec`ed, so its parent is `agy` on
+  Ubuntu's dash too, which forks a sole command where bash execs it. (#167)
+
+This is experimental, and specifically so: it drives undocumented `agy` internals (its CSRF
+token, its wake call and its status read). It is tested against `agy` 1.5.28; any other version
+gets a warning at launch and a probe that turns the wake off if anything has changed. The live
+suite (below) passes on Linux and macOS GitHub runners.
+
+### Sleepers: manage a peer's sleepers over `conjoin`
+
+`spanreed sleeper create|list|wake|sleep|retire|attach --host PEER` runs the command on a
+`conjoin`ed peer. The managed host must opt in with `spanreed sleeper remote-access on`, which
+needs a terminal and a typed confirmation; it is off by default. Turning it on lets every
+machine conjoined with that host run commands as you there (a remote create can choose any
+permission mode), and `remote-access on` says so before it asks. The target re-checks every argument itself, every request expires,
+and no request runs twice. A request needs the link attached: while it is reconnecting or
+stopped, the command fails at once and names the state. `--timeout` sets how long the command
+waits and how long the request lives. (#86; design #119; built in #128, #132, #154)
+
+### Codex workers, validated on a real `codex-cli`
+
+Codex workers were run end to end against `codex-cli` 0.176.0 (findings.md, Test 18), and the
+live suite now runs them against the current release (0.177.1 in its latest run). What that
+changed:
+
+- **An `--mode auto` worker can leave its sandbox at any sender's request.** An approved
+  escalation or file change runs outside Codex's sandbox. The owner chose to keep
+  auto-approving and say so: the approval log line, the auto preamble, `--doctor` and
+  architecture.md now all state it. Unescalated writes and network access stay confined in
+  `ask` and `auto`; `/tmp` and `$TMPDIR` stay writable there, which is now documented. (#159,
+  #162)
+- **`item/permissions/requestApproval` gets an empty grant**, `{"permissions": {}}`, and is no
+  longer put to the `ask` operator, whose answer it would have ignored. (#162)
+- **Thread status is read from the object `codex-cli` sends.** Every transition was logged
+  "(unmapped)" before, so the observed status never reached the registry. (#160)
+- **A thread that reports `systemError` shows as `blocked`**, with the reason in its focus,
+  while the worker keeps running. The next transition clears both. (#163)
+- **`--doctor` no longer credits the sandbox when the model never tried the write**, or when the
+  turn timed out; it says it measured nothing. (#161)
+- **A malformed JSON-RPC error fails that one call, not the worker.** Before, the worker died
+  without replying and a restart replayed the same message into the same crash. (#137, #145)
+- **A connection reset by the server names the call**, rather than a bare "Connection reset by
+  peer". (#118, #125)
+
+### Live tests gate every release
+
+`tests/live/` drives the real Claude Code, `agy` and Codex CLIs, on the cheapest model each
+offers, through sessions, sleepers, Codex modes, agy delivery and `conjoin` including
+`--host`. The release workflow runs it on Linux and macOS after the checks, and a failure
+blocks the PyPI upload; a missing key or CLI fails rather than skips. It never runs on pull
+requests. Before logs are uploaded, a guard fails the job if any API key, or anything shaped
+like one, is in them. (#157, #164, #169)
+
+### Fixes
+
+- **Sleepers sleep on their idle timeout again under newer Claude Code.** Claude Code 2.1.335
+  reports the inbox Monitor as type `monitor` rather than `shell`, so it counted as background
+  work and the sleeper never slept. The Monitor is now recognised by its command. (#165, #166)
+- **Cross-host mail queues while `conjoin` reconnects.** A dropped link used to delete the
+  peer's agents, so sends during the outage were refused, while a killed `conjoin` left them
+  behind looking live. Now the peer's agents stay while its
+  `conjoin` is running, `spanreed list` shows the link as `RECONNECTING`, and the reconnect
+  delivers the mail. Once no `conjoin` for the host is running, sends to it are refused with an
+  error that says so. (#34, #120, #122, #127)
+- **Cross-host mail gets past a torn inbox line.** A line cut short (a writer killed mid-line,
+  or a full disk) made every bridge delivery to that agent fail, so its cross-host mail was
+  lost while local mail still landed. (#134, #146)
+- **`sleeper create --trust` grants trust only once nothing can refuse the create.** A create
+  refused for a duplicate name used to leave the folder trusted anyway. (#148, #152)
+- **The release workflow runs the checks before publishing**, in a job that cannot mint a PyPI
+  token. A tag on a commit with failing checks no longer reaches PyPI. (#149, #151)
+- **`spanreed register` falls back on a `CLAUDE_PID` that is not a decimal number** (such as
+  `²`) instead of crashing. (#124)
+- **`make install-plugin` works**: it installs through the marketplace flow. (#138, #144)
+
+### Behind the scenes
+
+- The README leads with what spanreed does that native messaging does not, sleepers and
+  cross-machine messaging over SSH; the full comparison moved to `docs/native-messaging.md`.
+  (#116)
+- The SessionStart status block names `set_status`'s parameter, not just its values. (#117)
+- The test suite can no longer touch a live `~/.claude/spanreed`; a guard fails any test that
+  tries. (#150, #153)
+- Docs: one table for what a registry row's `pid` means (#124), the CLI's two callers (#38,
+  #141), and the resolver's exception for rows another live bridge mirrored (#130, #131).
+- Two flaky tests made deterministic. (#126, #133, #142, #143)
+
 ## 0.4.2
 
 **Upgrading:** update the package and the plugin on every host, the same way as for 0.4.1.
