@@ -52,11 +52,19 @@ jobs:
   # Live tests against the real Claude Code, agy and Codex (#157). A separate
   # workflow, also runnable by hand; its job holds the `live-tests` environment and
   # its keys. After `check`, so a tag with failing checks spends nothing on models.
+  #
+  # `secrets: inherit` is required even though the keys are `live-tests`
+  # environment secrets and live.yml's job declares that environment: GitHub's
+  # reusable-workflow docs say "The caller workflow must still pass the secret",
+  # and one it doesn't pass "resolves to an empty string in the reusable
+  # workflow". Without it the v0.5.0 run (48794886372) failed on unset keys.
+  # A hand dispatch of live.yml is not a call, so it never needed this.
   live:
     needs: check
     permissions:
       contents: read
     uses: ./.github/workflows/live.yml
+    secrets: inherit
 
   publish:
     needs: [check, live]

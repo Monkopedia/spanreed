@@ -159,7 +159,13 @@ both assert these match, so a half-bump fails `make check` / the tagged build.
 The release workflow has three jobs. `check` runs the version-sync assertion and
 the same checks as CI (`ruff format --check`, `ruff check`, `pyright`, `pytest`)
 with read-only permissions. `live` runs the live suite (see "Live tests") after
-`check`, with read-only permissions and the `live-tests` environment's keys.
+`check`, with read-only permissions and the `live-tests` environment's keys. The
+call passes them with `secrets: inherit`: a called workflow sees an environment
+secret only if its caller passes it, even when the called job declares the
+environment, and an unpassed one reads as an empty string ([GitHub: reuse
+workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)).
+The v0.5.0 tag's first run (48794886372) failed on exactly that, with nothing
+published. A hand dispatch is not a call, so it does not show this.
 `publish` needs both, and only it holds the `pypi` environment and the
 `id-token: write` permission it uses to build and publish. A tag on a commit with
 failing checks or failing live tests therefore never reaches PyPI, and neither the
