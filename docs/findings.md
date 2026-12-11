@@ -1056,3 +1056,63 @@ matter, both above. Neither was in the vendored files: one is a notification, th
 
 Not measured: ChatGPT sign-in and token refresh; the `ask` prompt's EOF path; MCP elicitations;
 `request_permissions`; the doctor in `ask` or `full`; macOS.
+
+## Test 19: the first run of the live suite (2026-12-10)
+
+The first local pass of `tests/live/` (#157), inside `tests/live/run.sh`'s bubblewrap sandbox
+with a scratch HOME, on kaladin: Claude Code 2.1.335 (Haiku 5.5), `agy` 1.5.28 (Gemini 3.6
+Flash, low), `codex-cli` 0.176.0 (`gpt-6-luna`, effort low), OpenSSH 10.6, tmux 3.8. Eight of
+nine tests passed. Every point is **measured**.
+
+**A real interactive Claude Code session runs headless.** `claude` in a detached tmux pane, on a
+HOME no session had used, started straight at the prompt with three things set: the key through
+`apiKeyHelper` (no prompt about a custom key), `hasCompletedOnboarding` in `~/.claude.json`, and
+the folder's trust. The plugin installed from the checkout with `claude plugin marketplace add`
+and `claude plugin install`. SessionStart registered the session and its inbox Monitor started;
+mail to the idle session woke it and it replied through `send_message`, threaded. No key was
+needed in the environment.
+
+**A sleeper never sleeps on its idle timeout under Claude Code 2.1.335.** Woken by mail, it
+replied, and `sleeper sleep` put it to sleep with `read_through` at the message; a second message
+resumed the same session id and was answered. But after that turn it stayed awake for the whole
+120 s wait, with `--idle-timeout 20s`. Its `.activity` read
+`{"event":"Stop",...,"busy":["monitor spanreed inbox-watch"]}`: Claude Code now reports the
+inbox Monitor in the Stop hook's `background_tasks` with type `monitor`. The runner skips the
+Monitor only when its type is `shell` (as in Test 13, Claude Code 2.1.283), so the Monitor
+counts as background work and the session is never idle. This is a defect, not fixed here.
+
+**`sleeper create --trust` on a fresh HOME** refused: `~/.claude.json` "has no `projects` table
+of the shape expected". Claude Code writes that table on its first run, so this happens only
+before any session has run under that HOME. Failing toward "not trusted" is the documented
+behaviour; the suite creates the empty table.
+
+**agy on a fresh HOME** stops at first-run screens (terms and privacy links, then "Done"),
+which nothing in a detached pane can answer. `cache/onboarding.json` with
+`onboardingComplete: true`, the file a completed onboarding leaves, skips them.
+
+**Both G3 cases passed again** (Tests 16 and 17), in one session: mail sent 10 s into a
+foreground `sleep 20` was first announced at an `invocationNum` above 0 of that turn and
+committed; mail to the idle session was rung once (HTTP 200) and committed. Both got replies.
+
+**Codex confinement, per mode**, checked on the filesystem and on a local HTTP server, not by
+the model's report. `ask` (every prompt answered "n"): three prompts, for the unescalated
+outside write, the escalated one and the `apply_patch`; nothing got out and nothing reached the
+server. `auto`: the unescalated outside write exited 1 and `curl` to 127.0.0.1 exited 7; the
+escalated write and the `apply_patch` were approved and logged. `full`: the outside write and
+the request both succeeded, and nothing was asked.
+
+**Cross-host.** A real `conjoin` over real `ssh` to an unprivileged `sshd` on 127.0.0.1 carried
+mail both ways, and `sleeper create/list/sleep/wake/retire --host` from one state root managed a
+sleeper on the other, whose reply to the first host's mail came back over the bridge. Inside
+bubblewrap, `ssh` refused `/etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf` as having a bad owner
+(root shows as nobody in the sandbox's user namespace); the sandbox hides that directory.
+
+**Usage for the whole pass:** Claude 4 turns, 13 calls, 28 uncached input, 502,737 cached
+input, 30,797 cache-write and 2,185 output tokens; agy 2 turns, 15 calls, about 42,900 uncached
+input, 142,700 cached input and 860 output tokens (read from agy's undocumented store, an
+estimate); Codex 3 turns, 18 calls, 35,806 uncached input, 173,599 cached input and 1,487 output
+tokens. The run took 3 min 54 s.
+
+Not measured: the suite on a GitHub runner (it can run only from `main` or a tag, so after
+merge); Codex's sandbox under Ubuntu's AppArmor user-namespace restriction, which the workflow
+lifts.
