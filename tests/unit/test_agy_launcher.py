@@ -345,6 +345,19 @@ class TestVerdict:
         (r,) = store.list_agents()
         assert r.agy is None
 
+    def test_a_recycled_pid_clears_the_field(self, store: StateStore) -> None:
+        """Same pid, different start time: another process, so not the session's own row."""
+        from spanreed.store import _RegistryDoc  # pyright: ignore[reportPrivateUsage]
+
+        store.register_agent("agy-w", "/w", os.getpid(), "agent-agy-w", agy=AgyRow(wake="on"))
+        path = store.root / "registry.json"
+        doc = _RegistryDoc.model_validate_json(path.read_text())
+        doc.agents[0].pid_start = (doc.agents[0].pid_start or 0) + 1
+        path.write_text(doc.model_dump_json())
+        store.register_agent("agy-w", "/w", os.getpid(), "agent-agy-w")
+        (r,) = store.list_agents()
+        assert r.agy is None
+
 
 class TestMirrored:
     """A peer's agy row: its synced ``agy.wake`` decides, with the sync's age."""

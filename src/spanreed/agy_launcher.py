@@ -232,8 +232,8 @@ def run(
         print(prepared.warning, file=err)
     print(
         f"spanreed agy: {prepared.record.agent_id} registered (pid {prepared.record.pid}). "
-        f"The live wake is not built yet in this spanreed: mail waits in the inbox for "
-        f"recv_messages.",
+        f"Mail is announced at the session's next model call; the live wake (ringing an "
+        f"idle session) is not built yet in this spanreed.",
         file=err,
     )
     err.flush()

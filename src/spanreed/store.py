@@ -372,9 +372,10 @@ class StateStore:
 
         ``agy`` is the row's Antigravity wake state, set only by ``spanreed agy``.
         An upsert that passes it replaces it. One that does not keeps it while
-        the pid is unchanged (the session's own MCP ``register_agent`` call must
-        not turn a not-live agy row into an ordinary live one), and clears it
-        when the pid changes, which is another process taking the row over.
+        the pid and its start time are unchanged (the session's own MCP
+        ``register_agent`` call must not turn a not-live agy row into an ordinary
+        live one), and clears it when either changes, which is another process
+        taking the row over, a recycled pid included.
         """
         if agent_id is not None:
             validate_agent_id(agent_id, qualified_ok=False)
@@ -405,7 +406,10 @@ class StateStore:
                     # status from a prior session would mislead the fleet view.
                     if agy is not None:
                         existing.agy = agy
-                    elif existing.pid != new_entry.pid:
+                    elif (existing.pid, existing.pid_start) != (
+                        new_entry.pid,
+                        new_entry.pid_start,
+                    ):
                         existing.agy = None
                     existing.pid = new_entry.pid
                     existing.pid_start = new_entry.pid_start

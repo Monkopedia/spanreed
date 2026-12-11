@@ -15,7 +15,9 @@ import ctypes
 import ctypes.util
 import os
 import struct
+import subprocess
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -188,3 +190,156 @@ def liveness(
     if info.start != recorded_start:
         return "dead"
     return "zombie" if info.zombie else "alive"
+
+
+# ---------------------------------------------------------------- hook_start
+
+
+def process_age(
+    pid: int, *, platform: Platform | None = None, sysctl: SysctlFn | None = None
+) -> float | None:
+    """Seconds since ``pid`` started, from the ``liveness`` start-time form, or ``None``.
+
+    Linux: field 22 against ``/proc/uptime``. macOS: ``p_starttime`` against the
+    wall clock. Used for a hook's own deadline (``hook_start``).
+    """
+    platform = platform or current_platform()
+    start = start_time(pid, platform=platform, sysctl=sysctl)
+    if start is None:
+        return None
+    if platform == "linux":
+        try:
+            uptime = float(Path("/proc/uptime").read_text().split()[0])
+            ticks = os.sysconf("SC_CLK_TCK")
+        except (OSError, ValueError, IndexError):
+            return None
+        return max(0.0, uptime - start / ticks)
+    return max(0.0, time.time() - start / 1_000_000)
+
+
+# ---------------------------------------------------------------- lock_table
+
+
+def presence_dir() -> Path:
+    """Where ``agy`` keeps one ``<conversation>.lock`` per open conversation."""
+    return Path.home() / ".gemini" / "antigravity-cli" / "presence"
+
+
+def presence_lock(conversation_id: str) -> Path:
+    return presence_dir() / f"{conversation_id}.lock"
+
+
+RunFn = Callable[[list[str], float], tuple[int, str] | None]
+"""Runs a command with a timeout, returning ``(returncode, stdout)``, or ``None``
+when it could not run or timed out (the child killed and reaped). Replaced in tests."""
+
+
+def run_bounded(argv: list[str], timeout: float) -> tuple[int, str] | None:
+    """Run ``argv`` for at most ``timeout`` seconds. On timeout, ``SIGKILL`` and reap."""
+    if timeout <= 0:
+        return None
+    try:
+        child = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        )
+    except OSError:
+        return None
+    try:
+        out, _ = child.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+        return None
+    return child.returncode, out.decode(errors="replace")
+
+
+def _linux_flock_holders(path: Path, locks_text: str | None = None) -> set[int] | None:
+    """Pids holding an ``flock`` on ``path`` per ``/proc/locks``, or ``None`` if unreadable.
+
+    ``/proc/locks`` prints ``MAJOR:MINOR:INODE`` with major and minor in hex.
+    Lines with ``->`` are waiters, not holders.
+    """
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return set()
+    except OSError:
+        return None
+    try:
+        text = locks_text if locks_text is not None else Path("/proc/locks").read_text()
+    except OSError:
+        return None
+    want = (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+    holders: set[int] = set()
+    for line in text.splitlines():
+        fields = line.split()
+        if "->" in fields or len(fields) < 6 or fields[1] != "FLOCK":
+            continue
+        try:
+            major, minor, inode = fields[5].split(":")
+            key = (int(major, 16), int(minor, 16), int(inode))
+            pid = int(fields[4])
+        except ValueError:
+            continue
+        if key == want:
+            holders.add(pid)
+    return holders
+
+
+def _darwin_lock_holders(path: Path, timeout: float, run: RunFn | None) -> set[int] | None:
+    """Pids with a lock on ``path`` per ``lsof -b -F pfl`` (designed, not measured).
+
+    ``lsof`` exits 1 with no output when nothing has the file open: that is an
+    answer (no holder), not a failure. ``-b`` avoids kernel calls that can block.
+    """
+    if not path.exists():
+        return set()
+    result = (run or run_bounded)(["lsof", "-b", "-F", "pfl", "--", str(path)], timeout)
+    if result is None:
+        return None
+    rc, out = result
+    if rc not in (0, 1) or (rc == 1 and out.strip()):
+        return None
+    holders: set[int] = set()
+    pid: int | None = None
+    for line in out.splitlines():
+        if line.startswith("p"):
+            try:
+                pid = int(line[1:])
+            except ValueError:
+                return None
+        elif line.startswith("l") and pid is not None and line[1:].strip() not in ("",):
+            holders.add(pid)
+    return holders
+
+
+def lock_holders(
+    path: Path,
+    *,
+    timeout: float,
+    platform: Platform | None = None,
+    run: RunFn | None = None,
+    locks_text: str | None = None,
+) -> set[int] | None:
+    """The ``lock_table`` check: pids holding a lock on ``path``, or ``None`` if unreadable."""
+    platform = platform or current_platform()
+    if platform == "linux":
+        return _linux_flock_holders(path, locks_text)
+    if platform == "darwin":
+        return _darwin_lock_holders(path, timeout, run)
+    return None
+
+
+def holds_presence(
+    pid: int,
+    conversation_id: str,
+    *,
+    timeout: float,
+    platform: Platform | None = None,
+    run: RunFn | None = None,
+) -> bool | None:
+    """Whether ``pid`` holds ``conversation_id``'s presence lock; ``None`` if unreadable."""
+    holders = lock_holders(
+        presence_lock(conversation_id), timeout=timeout, platform=platform, run=run
+    )
+    return None if holders is None else pid in holders

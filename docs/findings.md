@@ -817,3 +817,67 @@ Not measured: a Google-account (OAuth) login (#140 open question 5); `runState` 
 permission prompt or `ask_question` waits; `/resume` inside the TUI; a plugin installed with
 `agy plugin install` rather than discovered in a workspace; `injectSteps` output (every hook
 returned `{}`); macOS; any other `agy` version.
+
+## Test 16: the agy hooks, measured while building them (2026-12-10)
+
+For "Antigravity sessions" (architecture.md, #140), stage 2. `agy` 1.5.28, Linux, kaladin,
+Gemini API key, scratch `SPANREED_STATE_ROOT`. `~/.gemini` was backed up first and restored
+afterwards. There were two parts. First, a logging probe plugin in the lab workspace
+(`experiments/agy-hooks-probe/`), with five short model turns. Second, the real plugin
+(`plugins/spanreed-agy/`) installed with `agy plugin install`, under `spanreed agy`, with five
+more turns. Every point is **measured** unless marked *inferred*.
+
+**Injected steps reach the current call.** PreInvocation injected a distinct codeword before
+each model call. Asked to quote every codeword it was given, the turn's final call (invocation 1)
+quoted both its own (`CODE-1-…`) and invocation 0's. SessionStart's injected `systemMessage`
+reached the first call too, once its output parsed (below).
+
+**The hook output schema differs from the shipped document.** The `agy-customizations` skill
+documents `{"systemMessage": {"systemMessage": "", "metadata": {"user_markdown": "..."}}}` for
+text the person sees and the model does not. In 1.5.28 that output fails: agy's log shows the
+hook panicking with "type mismatch: cannot convert string to message", and nothing is injected.
+The binary's `HookSystemMessage` has `metadata`, `media` and `renderInfo` (`title`,
+`titlePrefix`, `markdown`, `hidden`). `renderInfo.markdown` parsed, but nothing visible appeared
+in the TUI. The documented `{"errorMessage": {"userMessage": "..."}}` **renders in the TUI** as a
+warning line (⚠) above the turn's reply. Whether the model saw it was not checked; the document
+says it does not. So the "not on the bus" line uses `errorMessage` (owner decision on #140,
+comment 7604317260).
+
+**Cancel.** Pressing Esc about 1.8 s into a model call (invocation 0) **fired no Stop**: no
+Stop within 20 s, and the next turn began with invocation 0. That call's injected
+`systemMessage` **was kept**. Asked in the next turn to quote every codeword in the
+conversation, the model quoted it. Ctrl-C was not tried.
+
+**Hook input.** The keys seen were `artifactDirectoryPath`, `conversationId`, `cwd`,
+`hookEventName`, `lastUserInput`, `modelName`, `rootConversationId`, `transcriptPath`,
+`workspacePaths`, plus `invocationNum` and `initialNumSteps` on PreInvocation, and
+`continuationActive`, `error`, `executionNum`, `fullyIdle` and `terminationReason` on Stop.
+None identifies the turn. Stop's output `{}` was accepted with no logged error.
+
+**The presence lock at the first events.** On a fresh launch, `/proc/locks` showed `agy`'s pid
+holding the new conversation's `presence/<id>.lock` (a `FLOCK`) when SessionStart and the
+first PreInvocation ran. After `/clear`, the same held for the new conversation.
+
+**Environment.** Hooks and the plugin's MCP server got `SPANREED_AGY_SESSION` and
+`SPANREED_AGY_STAT` from the launch environment. The MCP server's parent was the `agy` pid.
+
+**A globally installed plugin.** `agy plugin install <dir>` copied the plugin to
+`~/.gemini/config/plugins/spanreed-agy/`, kept the shim's execute bit, and loaded both its hooks
+and its MCP server. `agy plugin validate --strict` asks for a `version`. The plugin's MCP tools
+are named `spanreed-agy_spanreed/<tool>` in the TUI.
+
+**Delivery end to end (the real plugin).**
+- Mail sent while the session was idle, after its first turn, was named in the next turn's first
+  PreInvocation notice. The model called `recv_messages`, then the spanreed `send_message`, and
+  the reply reached the sender as from `agent-lab1`. The notice was committed: `announced_through`
+  moved, `notice_pending` went back to `null`, and `.fast` held `<offset> <inode> <inbox path>`.
+- **Mid-turn delivery (G3 acceptance, first case): passed.** In one turn the model ran a
+  foreground `sleep 20; echo finished`. Mail sent 10 s into the turn was recorded as a pending
+  notice at that turn's invocation 2, 8 s later. The same turn read it, replied, and committed
+  it. When the model was instead free to background a command, the turn ended, and agy started
+  a new turn when the background command finished. That turn's invocation 0 carried the notice.
+- **Cost.** The shim's skip path took about 2 ms per call (20 runs). A Python hook start, the
+  path taken when the shim does not skip, took about 117 ms.
+
+Not measured: subagents' hooks and locks; Ctrl-C; a failed or retried model call; `/resume`
+inside the TUI.

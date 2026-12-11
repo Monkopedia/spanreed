@@ -853,6 +853,13 @@ def _cmd_agy(args: argparse.Namespace) -> int:
     return run_agy(name=args.name, agy_args=agy_args)
 
 
+def _cmd_agy_hook(args: argparse.Namespace) -> int:
+    """One of the spanreed agy plugin's hooks. Plumbing, not for people."""
+    from spanreed.agy_hooks import main as run_hook
+
+    return run_hook(args.event, state_root=default_state_root())
+
+
 def _cmd_session_start(_args: argparse.Namespace) -> int:
     """Register this session and emit the SessionStart hook output to stdout."""
     agent_id, name = derive_agent_identity()
@@ -1278,6 +1285,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_agy.add_argument("agy_args", nargs=argparse.REMAINDER, help="-- AGY_ARGS...")
 
+    p_agy_hook = sub.add_parser("agy-hook", help=argparse.SUPPRESS)
+    p_agy_hook.add_argument("event", choices=["session-start", "pre-invocation", "stop"])
+
     p_conjoin = sub.add_parser(
         "conjoin", help="Conjoin this bus to a peer host's bus over a persistent SSH bridge"
     )
@@ -1424,6 +1434,7 @@ _DISPATCH = {
     "log": _cmd_log,
     "codex": _cmd_codex,
     "agy": _cmd_agy,
+    "agy-hook": _cmd_agy_hook,
     "conjoin": _cmd_conjoin,
     "sleeper": _cmd_sleeper,
 }
