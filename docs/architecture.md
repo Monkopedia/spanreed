@@ -635,7 +635,7 @@ person validates them on a Mac (below).
 | Check (as `--doctor` names it) | Linux (measured unless noted) | macOS (designed, not measured) | If it cannot answer |
 |---|---|---|---|
 | `ports` | `/proc/<pid>/fd` socket inodes against `/proc/<pid>/net/tcp`, `tcp6` | `lsof -b -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn` (3 s timeout, child killed), keeping `127.0.0.1` and `[::1]` | no port: wake `off`, "port lookup failed: <reason>" |
-| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (measured, Test 16) | `lsof -b -F pfl <lock file>` (the deadline's remainder in a hook, 3 s in the doctor's self-test; child killed), the `l` (lock) field for `agy`'s pid. The waker reads every presence lock in one `lsof -b -F pfln -- <each lock file>` (3 s), keeping the files whose `l` field is set for `agy`'s pid, so it can count them with one process per cycle | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later: a hook ignores that event; the waker sets `blind`, "presence lock unreadable", for that cycle and does not ring |
+| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (measured, Test 16) | `lsof -b -F pfl <lock file>` (the deadline's remainder in a hook, 3 s in the doctor's self-test; child killed), the `l` (lock) field for `agy`'s pid. The waker reads every presence lock in one `lsof -b -F pfln -- <each lock file>` (3 s), keeping the files whose `l` field is set for `agy`'s pid, so it can count them with one process per cycle. `lsof` exits 1 when any named file is open by nobody, as the lock files of ended conversations are, and still lists the open ones, so exit 1 with output is an answer; only a timeout, exit 2 or more, or output that does not parse cannot answer (review on #158) | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later: a hook ignores that event; the waker sets `blind`, "presence lock unreadable", for that cycle and does not ring |
 | `liveness` (alive, zombie, start time) | `kill(pid, 0)`; `/proc/<pid>/stat` state and field 22 (clock ticks since boot) | `kill(pid, 0)`; `sysctl` `kern.proc.pid.<pid>` through `ctypes`: `p_stat` (`SZOMB` is a zombie) and `p_starttime` (microseconds since the epoch) | see "Liveness that cannot answer" below; never a deletion |
 | `hook_start` (the hook's own start time, for its deadline) | `/proc/self/stat` field 22 | the same `sysctl` read, on its own pid | the deadline is 2.5 s from when the hook module loads (about 0.1-0.2 s after the process starts) instead of 3 s from the process's start, so the 4.5 s hard limit lands that much late, still before `agy`'s 5 s timeout |
 | `stat` (the shim's size and inode) | `stat -c '%s %i'` | `stat -f '%z %i'` | the shim `exec`s Python, which reads the inbox itself |
@@ -1078,7 +1078,10 @@ makes has a 3 s timeout.**
 cannot tell idle from running. Wake becomes `blind` until a read succeeds, and the note says
 why. While `blind` for this cause, and only this one, the waker rings **without** the idle check,
 under the same backoff: the delay after each ring steps through 15 s, 60 s and 240 s by the rings
-sent while `blind`, and stays at 240 s. A ring
+sent while `blind`, and stays at 240 s. A live ring just before counts as the first, so the
+first `blind` ring still waits 15 s after it, and a hook's commit starts the backoff over, as it
+does the count. A failed `blind` ring is counted in the next cycle's record write, so a cycle
+still takes the record lock once. A ring
 into a running turn is harmless (measured: it is read within the turn). Only a ring that
 **fails** (a non-200 or a timeout) counts toward the limit of 3. A 200 does not count, because
 without a status the waker cannot tell a dropped ring from a turn that is simply long. Counting
@@ -1315,7 +1318,8 @@ launch:
 
 On a Mac, this is the validation path for G13: its output names the macOS form to fix.
 
-Each check prints pass or fail and what that means. A full wake test needs two model turns, one to
+Each check prints pass or fail and what that means. An untested version prints WARN and does
+not fail the doctor, since the version policy is to check and warn, never refuse. A full wake test needs two model turns, one to
 create a conversation and one rung, so it is not part of v1's doctor (G11). CI cannot run any of
 this, because `agy` is not on the build host. A Codex worker has the same limit.
 
@@ -1458,8 +1462,12 @@ kept here, with the answer, so the list's numbering stays stable.
 14. A Google-account login (OAuth). Only an API key was used (G5).
 15. **Every macOS form in "Linux and macOS" (G13).** The test is to run
     `spanreed agy --doctor`, then `spanreed agy --doctor --pid P` against a launched session,
-    on the Mac. Each platform check prints pass or fail by name. Not covered by the doctor:
-    whether another user can read `agy`'s environment through `ps`.
+    on the Mac. Each platform check prints pass or fail by name. **The first thing to look
+    at is `lock_table`.** On Linux, `lsof -b` with a named file did not report a lock that was
+    held, and found it without `-b` (measured by #158's reviewer). If Darwin's `-b` does the
+    same, the self-test fails and every launch on a Mac reads `off` with
+    `lock_table: unavailable`. That is fail-safe, but the wake never works there. Not covered
+    by the doctor: whether another user can read `agy`'s environment through `ps`.
 16. Any `agy` version but 1.5.28.
 
 **Acceptance tests before merge.** The owner made G3 conditional on these. The implementation

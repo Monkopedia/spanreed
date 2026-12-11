@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -434,6 +435,57 @@ class TestStates:
             live.advance_s(delay)
             live.cycle(seconds=0)
         assert live.record.wake == "off" and "HTTP 503" in (live.record.note or "")
+
+    def test_a_hook_commit_resets_the_blind_backoff(self, live: Rig) -> None:
+        live.server.run_state = "RUN_STATE_SOMETHING_NEW"
+        m = live.mail()
+        live.cycle()
+        live.advance_s(15)
+        live.cycle(seconds=0)  # ring 2: the next delay would be 60 s
+        assert len(live.server.rings()) == 2
+        live.commit(m)
+        live.mail()  # new mail already waiting when the cycle sees the commit
+        live.cycle(seconds=0)
+        assert len(live.server.rings()) == 3  # at once, not 60 s later
+
+    def test_the_first_blind_ring_waits_15_s_after_a_live_ring(self, live: Rig) -> None:
+        live.mail()
+        live.cycle()  # a live ring
+        live.server.run_state = "RUN_STATE_SOMETHING_NEW"
+        live.cycle()
+        assert live.record.wake == "blind" and len(live.server.rings()) == 1
+        live.advance_s(13)
+        live.cycle(seconds=0)
+        assert len(live.server.rings()) == 2
+
+    def test_a_failed_blind_ring_takes_no_second_record_lock(
+        self, live: Rig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        live.server.run_state = "RUN_STATE_SOMETHING_NEW"
+        live.server.ring_status = 503
+        live.mail()
+        calls: list[int] = []
+        real = live.waker._rmw  # pyright: ignore[reportPrivateUsage]
+
+        def counting(change: Callable[[AgyRecord], None]) -> AgyRecord | None:
+            calls.append(1)
+            return real(change)
+
+        monkeypatch.setattr(live.waker, "_rmw", counting)
+        live.cycle()
+        assert len(live.server.rings()) == 1 and calls == [1]
+        assert live.record.rings_undelivered == 0
+        live.cycle()  # counted at the next cycle's one write
+        assert calls == [1, 1] and live.record.rings_undelivered == 1
+
+    def test_a_failed_blind_ring_is_not_counted_after_a_commit(self, live: Rig) -> None:
+        live.server.run_state = "RUN_STATE_SOMETHING_NEW"
+        live.server.ring_status = 503
+        m = live.mail()
+        live.cycle()
+        live.commit(m)
+        live.cycle()
+        assert live.record.rings_undelivered == 0
 
     def test_status_is_not_written_while_blind(self, live: Rig) -> None:
         live.cycle()

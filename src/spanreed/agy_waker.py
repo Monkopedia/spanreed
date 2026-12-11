@@ -86,6 +86,7 @@ class Plan:
     lines: list[InboxLine] = field(default_factory=lambda: list[InboxLine]())
     conversation: str | None = None
     since: str | None = None
+    marker: str | None = None
 
 
 class Waker:
@@ -135,6 +136,9 @@ class Waker:
         self.blind_rings = 0
         """Rings sent while ``blind`` for the status alone: they set the backoff but
         do not count toward the limit, where only failed rings count."""
+        self.marker_seen: str | None = record.announced_through
+        self.failed_blind_ring: tuple[str | None] | None = None
+        """The marker a failed blind ring was sent at, counted at the next record write."""
         self.last_row: AgyRow | None = None
         self.last_status: str | None = None
         self.last_ring_result = ""
@@ -283,6 +287,18 @@ class Waker:
         plan = Plan()
 
         def change(r: AgyRecord) -> None:
+            if r.announced_through != self.marker_seen:
+                # A hook committed: the blind backoff starts over, like the count.
+                self.marker_seen = r.announced_through
+                self.blind_rings = 0
+            if self.failed_blind_ring is not None:
+                (at_marker,) = self.failed_blind_ring
+                # A failed ring while blind, counted here, in this cycle's one record
+                # write, rather than in a second lock wait after the ring. Not if a
+                # hook has committed since: its reset stands.
+                if at_marker == r.announced_through:
+                    r.rings_undelivered += 1
+                self.failed_blind_ring = None
             hook_acted = (
                 r.announced_through != snapshot.announced_through
                 or r.notice_pending != snapshot.notice_pending
@@ -315,7 +331,10 @@ class Waker:
             )
             if eligible:
                 n = r.rings_undelivered
-                sent = self.blind_rings if wake == "blind" else n
+                # Rings sent while blind set its backoff (200s do not count toward the
+                # limit). A live ring before it counts as one, so the first blind ring
+                # still waits 15 s after it.
+                sent = max(self.blind_rings, 1 if n > 0 else 0) if wake == "blind" else n
                 allowed = self._backoff_allows(sent, r.last_ring_at, now)
                 if n >= len(RING_DELAYS_S) and allowed:
                     wake = "off"
@@ -339,6 +358,7 @@ class Waker:
             plan.lines = lines or []
             plan.conversation = r.conversation_id
             plan.since = r.announced_through if reads.marker_found else None
+            plan.marker = r.announced_through
 
         if self._rmw(change) is None:
             self.lock_misses += 1
@@ -353,7 +373,13 @@ class Waker:
                 self.store.set_status(self.agent_id, status)
                 self.last_status = status
         if plan.ring and plan.conversation is not None:
-            self._ring(plan.conversation, plan.lines, plan.since, blind=plan.wake == "blind")
+            self._ring(
+                plan.conversation,
+                plan.lines,
+                plan.since,
+                blind=plan.wake == "blind",
+                marker=plan.marker,
+            )
         return True
 
     @staticmethod
@@ -398,7 +424,13 @@ class Waker:
         return self.live_value, self._live_note()
 
     def _ring(
-        self, conversation: str, lines: list[InboxLine], since: str | None, *, blind: bool
+        self,
+        conversation: str,
+        lines: list[InboxLine],
+        since: str | None,
+        *,
+        blind: bool,
+        marker: str | None = None,
     ) -> None:
         assert self.server is not None
         doorbell = notice_text(self.agent_id, lines, since)
@@ -412,11 +444,7 @@ class Waker:
             f"{reply.describe()}"
         )
         if blind and not ok:
-
-            def count(r: AgyRecord) -> None:
-                r.rings_undelivered += 1
-
-            self._rmw(count)
+            self.failed_blind_ring = (marker,)
 
     # ------------------------------------------------------------ the loop
 
