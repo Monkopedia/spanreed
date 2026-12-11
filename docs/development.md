@@ -107,7 +107,8 @@ environment with the three keys removed, and each reaches its CLI only as above.
 
 **In CI.** `.github/workflows/live.yml` installs `claude` (npm
 `@anthropic-ai/claude-code`), `codex` (npm `@openai/codex`) and `agy` (its official
-installer), logs each version, and runs `make live` in a job with
+installer), logs each version, and runs `make live`, on `ubuntu-latest` and on
+`macos-latest` (a matrix: both must pass), in a job with
 `environment: live-tests`, `contents: read`, a 45-minute timeout and
 `SPANREED_LIVE_REQUIRE=1`. The CLIs are installed unpinned, at their latest
 versions, so a vendor release that breaks the bus shows up here; the cost is that
@@ -115,14 +116,22 @@ whatever they install runs in the step that holds all three keys. Pinning them i
 the owner's call. It runs:
 - in the release workflow, as the `live` job after `check`; `publish` needs both,
   so a failing live test blocks the PyPI upload;
-- by hand, with "Run workflow" (`workflow_dispatch`). The `live-tests`
+- by hand, with "Run workflow" (`workflow_dispatch`). Its `only` input picks a
+  subset to save model spend while iterating: `all` (the default), `linux`,
+  `macos`, or `macos-agy` (just `tests/live/test_agy.py` on macOS). The `live-tests`
   environment, which holds `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and
   `OPENAI_API_KEY`, admits only `main` and `v*` tags. A dispatch from any other
   branch is refused by that policy before the job starts, so it cannot read the
   keys: a branch is tested live only after it merges.
 
-On the runner the job also lets unprivileged user namespaces through AppArmor
-(Codex's Linux sandbox uses them) and installs `openssh-server` and `tmux`.
+On the Linux runner the job also lets unprivileged user namespaces through AppArmor
+(Codex's Linux sandbox uses them) and installs `openssh-server` and `tmux`. On
+macOS it installs `tmux` with Homebrew; `ssh` and `sshd` ship with the system, and
+Codex's sandbox there is Seatbelt, which needs no setup. The agy tests keep
+`agy-platform.txt`, the raw lock, port and process reads for the session's `agy`
+(`lsof` on macOS, `/proc/locks` on Linux), so a platform read that disagrees with
+the design can be compared with what the machine said. Logs upload as
+`live-logs-Linux` and `live-logs-macOS`.
 Before anything is uploaded, `tests/live/leak_guard.py` scans the logs to upload
 and the suite's temp tree for the three key values and for anything shaped like
 one of those keys, and fails the job on a find; the logs are uploaded only if it
