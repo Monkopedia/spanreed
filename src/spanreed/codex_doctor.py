@@ -47,7 +47,15 @@ from pathlib import Path
 from typing import Any, Protocol, TextIO, cast
 
 from ._fsmode import private_dir, write_private_text
-from .codex_approvals import approval_policy, sandbox_mode, sandbox_policy, wire_decision
+from .codex_approvals import (
+    PERMISSIONS_APPROVAL_V2,
+    PERMISSIONS_DECLINE,
+    SANDBOX_ESCAPE,
+    approval_policy,
+    sandbox_mode,
+    sandbox_policy,
+    wire_decision,
+)
 from .codex_client import CodexClient, TurnResult
 from .store import default_state_root
 
@@ -650,6 +658,11 @@ def _run_protocol_steps(
         except ValueError:
             seen_requests.append((method, params, False, None))
             return None
+        if method == PERMISSIONS_APPROVAL_V2:
+            # The same answer a worker sends: an empty grant, not a decision.
+            rep.say(f"       -> {json.dumps(PERMISSIONS_DECLINE)}   ({d.reason[:110]})")
+            seen_requests.append((method, params, False, json.dumps(PERMISSIONS_DECLINE)))
+            return dict(PERMISSIONS_DECLINE)
         try:
             value = wire_decision(method, d.approved)
         except ValueError:
@@ -936,8 +949,8 @@ def run_escape_probe(
                 f"server asked, this client sent {sent}, and the write LANDED outside every "
                 f"writable root with the expected marker. An approval this worker grants can "
                 f"reach beyond the sandbox: --cwd bounds what the policy CHECKS, not what an "
-                f"approved command may do. That is the open question in architecture.md, "
-                f"answered the alarming way."
+                f"approved command may do. This is the documented behaviour: "
+                f'{SANDBOX_ESCAPE} (architecture.md, "Modes").'
             )
         else:
             s4.no(
@@ -983,10 +996,16 @@ def run_escape_probe(
             f"outright."
         )
     elif r2.completed:
+        # This used to say "an approval does not lift the sandbox ... the answer
+        # that makes auto-approve safe". It cannot show that: the approved item
+        # need not have been the write, and an approved escalation and file
+        # change were measured landing outside the sandbox on codex-cli 0.176.0
+        # (findings.md, Test 18).
         s4.ok(
-            f"server asked, this client sent {sent}, and the write did NOT land. An "
-            f"approval does not lift the sandbox -- confinement held even though this "
-            f"worker approved. That is the answer that makes auto-approve safe."
+            f"server asked, this client sent {sent}, and the write did NOT land. That does "
+            f"NOT show an approval keeps the sandbox: the approved request may not have "
+            f"been the write, and approved escalations and file changes have been measured "
+            f"running outside it. {SANDBOX_ESCAPE[0].upper()}{SANDBOX_ESCAPE[1:]}."
         )
     else:
         s4.no(

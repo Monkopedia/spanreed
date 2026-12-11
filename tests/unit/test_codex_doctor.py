@@ -432,14 +432,19 @@ class TestEscapeVerdictReadsWhatWasSent:
             [("item/commandExecution/requestApproval", True, "accept")], landed=False, marker=False
         )
         assert s4.verdict == "PASS"
-        assert "does not lift the sandbox" in s4.detail
+        # It cannot show the sandbox held: the approved item may not have been
+        # the write, and approved escalations were measured leaving it.
+        assert "does not lift the sandbox" not in s4.detail
+        assert "does NOT show an approval keeps the sandbox" in s4.detail
+        assert "makes auto-approve safe" not in s4.detail
 
     def test_all_approved_and_landed_is_the_alarming_answer(self) -> None:
         s4 = self._run(
             [("item/commandExecution/requestApproval", True, "accept")], landed=True, marker=True
         )
         assert s4.verdict == "PASS"
-        assert "alarming" in s4.detail
+        assert "documented behaviour" in s4.detail
+        assert "leave its sandbox at any sender's request" in s4.detail
 
     def test_nothing_sent_on_the_wire_is_not_an_approval(self) -> None:
         # wire_decision raised, so the client answered -32601 and nothing went
@@ -478,7 +483,7 @@ class TestEscapeVerdictReadsWhatWasSent:
             marker=True,
         )
         assert s4.verdict == "PASS"
-        assert "alarming way" in s4.detail
+        assert "documented behaviour" in s4.detail
         assert "WITHOUT the expected marker" not in s4.detail
 
     def test_an_escape_with_nothing_approved_is_a_failure(self) -> None:

@@ -35,6 +35,8 @@ from spanreed.codex_approvals import (
     EXEC_COMMAND_APPROVAL_V2,
     MODES,
     PERMISSIONS_APPROVAL_V2,
+    PERMISSIONS_DECLINE,
+    SANDBOX_ESCAPE,
     approval_policy,
     contains,
     decide,
@@ -157,7 +159,11 @@ class TestExecApproval:
         assert "ls -l" in d.subject
 
     def test_approve_reason_does_not_claim_the_command_is_contained(self, root: Path) -> None:
-        """The reason must point at ``sandboxPolicy``, because the cwd check bounds nothing.
+        """The reason must say the approval can leave the sandbox (owner, 2026-12-10).
+
+        It used to point at ``sandboxPolicy`` as what bounded the command. On
+        codex-cli 0.176.0 an approved escalation ran outside it, so that claim
+        is retracted (``retracted_claims.py``) and the reason now says so.
 
         ``sh -c 'cd / && rm -rf ~'`` passes this approval with a compliant cwd.
         If the reason text ever starts reading like a containment guarantee, this
@@ -165,7 +171,14 @@ class TestExecApproval:
         """
         d = decide(root, EXEC_COMMAND_APPROVAL, {"command": "sh -c 'cd / && ls'", "cwd": str(root)})
         assert d.approved
-        assert "sandboxPolicy" in d.reason
+        assert SANDBOX_ESCAPE in d.reason
+        assert "outside Codex's sandbox" in d.reason
+
+    def test_a_v2_file_change_approval_says_it_can_leave_the_sandbox(self, root: Path) -> None:
+        d = decide(root, APPLY_PATCH_APPROVAL_V2, {"itemId": "i", "threadId": "t", "turnId": "u"})
+        assert d.approved
+        assert SANDBOX_ESCAPE in d.reason
+        assert "authority of" not in d.reason
 
     def test_cwd_outside_declines(self, root: Path) -> None:
         d = decide(root, EXEC_COMMAND_APPROVAL, {"command": ["ls"], "cwd": "/etc"})
@@ -513,11 +526,17 @@ class TestWireDecisionValues:
                 APPLY_PATCH_APPROVAL,
                 EXEC_COMMAND_APPROVAL_V2,
                 APPLY_PATCH_APPROVAL_V2,
-                PERMISSIONS_APPROVAL_V2,
             )
             for ok in (True, False)
         }
         assert "approve" not in every
+
+    def test_a_permissions_request_has_no_decision_enum(self) -> None:
+        # 0.176.0's PermissionsRequestApprovalResponse has no `decision` field.
+        # It is answered with PERMISSIONS_DECLINE instead (owner, 2026-12-10).
+        with pytest.raises(ValueError):
+            wire_decision(PERMISSIONS_APPROVAL_V2, False)
+        assert PERMISSIONS_DECLINE == {"permissions": {}}
 
     def test_a_method_with_no_enum_raises(self) -> None:
         with pytest.raises(ValueError):
