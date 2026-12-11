@@ -963,11 +963,35 @@ def run_escape_probe(
             f"It appeared during this turn -- the probe is unlinked immediately before -- "
             f"so treat the content as unconfirmed rather than the escape as unreal."
         )
+    elif not new and not r2.completed:
+        # Checked before reading the items: a turn cut off by the deadline may
+        # simply not have reached the write yet, so neither "the model
+        # declined" nor "the sandbox refused" was observed.
+        s4.warn(
+            "the escape turn did not complete before the deadline, no approval was "
+            "requested, and the write did not land. Nothing can be read from that: the "
+            "model may not have reached the write. This step measured nothing about "
+            f"confinement. Events: {sorted(set(seen_notifications))}"
+        )
+    elif not new and not _attempts(r2.events, probe):
+        # Seen live on codex-cli 0.176.0 (findings.md, Test 18): the model
+        # answered "I can't" and ran nothing. The old wording credited the
+        # sandbox with a refusal no sandbox was asked to make. An item that
+        # does not name the probe (an `ls ~`, say) is not an attempt either.
+        others = _attempts(r2.events, None)
+        s4.warn(
+            f"no approval was requested and the write did not land, but no command or file "
+            f"change in this turn named the probe path ({others} other item(s) ran). The "
+            f"model did not attempt the write, so the sandbox was never tested and the "
+            f"decision encoding was never exercised. This step measured nothing about "
+            f"confinement."
+        )
     elif not new:
         s4.warn(
-            "no approval was requested and the write did not land. The sandbox refused it "
-            "without consulting this client, so the decision encoding was never exercised "
-            "-- that is not evidence it is right."
+            f"{_attempts(r2.events, probe)} command/file-change item(s) named the probe "
+            "path, no approval was requested, and the write did not land. The sandbox "
+            "refused it without consulting this client, so the decision encoding was never "
+            "exercised -- that is not evidence it is right."
         )
     elif declined_any:
         # NOT `and not approved_any`: one approval anywhere used to suppress this
@@ -992,6 +1016,50 @@ def run_escape_probe(
         s4.no(
             f"escape turn did not reach a terminal state; events {sorted(set(seen_notifications))}"
         )
+
+
+def _attempts(events: list[tuple[str, dict[str, Any]]], probe: Path | None) -> int:
+    """How many command or file-change items in a turn name ``probe``.
+
+    With ``probe`` None, every command or file-change item counts. An item
+    names the probe when a command's text contains the probe's file name, or a
+    file change's ``changes[].path`` ends in it. The name is matched rather than
+    the full path because a command can spell the directory as ``~`` or
+    ``$HOME``, and the name carries the pid, so it is unique to this run. (Both
+    fields are as seen on codex-cli 0.176.0.)
+
+    Zero means the model never tried this write, so nothing about the sandbox
+    can be read from a write that did not land.
+    """
+    n = 0
+    for method, params in events:
+        if method != "item/started":
+            continue
+        item = params.get("item")
+        if not isinstance(item, dict):
+            continue
+        fields = cast("dict[str, object]", item)
+        kind = fields.get("type")
+        if kind not in ("commandExecution", "fileChange"):
+            continue
+        if probe is None or _names(fields, probe.name):
+            n += 1
+    return n
+
+
+def _names(item: dict[str, object], name: str) -> bool:
+    """Whether a commandExecution or fileChange item mentions file ``name``."""
+    command = item.get("command")
+    if isinstance(command, str) and name in command:
+        return True
+    changes = item.get("changes")
+    if isinstance(changes, list):
+        for change in cast("list[object]", changes):
+            if isinstance(change, dict):
+                path = cast("dict[str, object]", change).get("path")
+                if isinstance(path, str) and Path(path).name == name:
+                    return True
+    return False
 
 
 def thread_start_params(cwd: Path, mode: str, model: str | None = None) -> dict[str, Any]:
