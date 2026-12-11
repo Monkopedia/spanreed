@@ -1147,3 +1147,28 @@ task; with that and the `exec` fix, the test passed 3 of 3 times under Ubuntu's 
 prompt back to the plain task, the test passed 3 of 3 times under Ubuntu's `dash`, about 30 s
 each: the model read and answered the mid-turn mail every time. Three runs are too few to call
 the skip fixed.
+
+## Test 21: the first agy run on a macOS runner (2026-12-11)
+
+`tests/live/test_agy.py` on `macos-latest` (run 48697348994, `only: macos-agy`), `agy` 1.5.28,
+`lsof` 4.91. Both tests failed. Every point is **measured**.
+
+- **The doctor crashed** in its `liveness` check: macOS's Python has no `os.waitid`. The
+  traceback hid every later check.
+- **`lsof -b` with a named file fails on macOS.** It cannot stat the file ("avoiding stat ...
+  -b was specified", then "status error ... Resource temporarily unavailable") and prints its
+  usage, exit 1.
+- **Without `-b`, `lsof` does not report `agy`'s `flock`.** `lsof -F pfln -- <presence lock>`
+  listed `agy`'s pid as the file's opener with a blank lock field (`l `). So the launch
+  self-test failed ("the reader did not see the test child's lock (it saw [])"), the record
+  read `lock_table: unavailable` and wake `off`, as designed for this case. No ring can be
+  sent on macOS with this reader.
+- **`ports` works:** `lsof -b -nP -a -p <agy> -iTCP -sTCP:LISTEN -Fn` (exit 0) listed two
+  loopback listeners, with `-b` noise on stderr only. The waker's probe found the HTTP port
+  and every probe passed.
+- **The hooks ran with `agy` as their parent** (macOS's `sh`, with the `exec` from Test 20),
+  and with the lock table unavailable they fell back to the conversation id: SessionStart
+  recorded the conversation, and the mid-turn notice was announced at invocation 1 and
+  committed.
+- **The model passed over the notice again** (G19): it said "done" without calling
+  `recv_messages`, with the policy pointer in the notice. The test timed out on the reply.

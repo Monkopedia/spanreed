@@ -287,14 +287,16 @@ def _linux_flock_holders(path: Path, locks_text: str | None = None) -> set[int] 
 
 
 def _darwin_lock_holders(path: Path, timeout: float, run: RunFn | None) -> set[int] | None:
-    """Pids with a lock on ``path`` per ``lsof -b -F pfl`` (designed, not measured).
+    """Pids with a lock on ``path`` per ``lsof -F pfl``.
 
     ``lsof`` exits 1 with no output when nothing has the file open: that is an
-    answer (no holder), not a failure. ``-b`` avoids kernel calls that can block.
+    answer (no holder), not a failure. No ``-b``: with it, macOS's ``lsof`` cannot
+    stat a named file and fails outright (measured, findings.md Test 21); the
+    bounded run's timeout is what keeps a slow ``lsof`` from blocking.
     """
     if not path.exists():
         return set()
-    result = (run or run_bounded)(["lsof", "-b", "-F", "pfl", "--", str(path)], timeout)
+    result = (run or run_bounded)(["lsof", "-F", "pfl", "--", str(path)], timeout)
     if result is None:
         return None
     rc, out = result
@@ -426,7 +428,7 @@ def presence_locks_held(
     """Every conversation whose presence lock ``pid`` holds, or ``None`` if unreadable.
 
     Linux: one read of ``/proc/locks`` against the inodes in the presence
-    directory. macOS: one ``lsof -b -F pfln -- <every presence lock>``, the
+    directory. macOS: one ``lsof -F pfln -- <every presence lock>``, the
     ``lock_table`` form for all the lock files at once, keeping the files whose
     ``l`` field is set for ``pid`` (designed, not measured). One process per
     cycle, as the waker's bound allows.
@@ -468,7 +470,8 @@ def presence_locks_held(
             return None
         if not files:
             return set()
-        result = (run or run_bounded)(["lsof", "-b", "-F", "pfln", "--", *files], timeout)
+        # No -b, as in _darwin_lock_holders.
+        result = (run or run_bounded)(["lsof", "-F", "pfln", "--", *files], timeout)
         if result is None:
             return None
         rc, out = result

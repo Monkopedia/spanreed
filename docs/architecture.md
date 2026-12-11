@@ -686,8 +686,8 @@ person validates them on a Mac (below).
 
 | Check (as `--doctor` names it) | Linux (measured unless noted) | macOS (designed, not measured) | If it cannot answer |
 |---|---|---|---|
-| `ports` | `/proc/<pid>/fd` socket inodes against `/proc/<pid>/net/tcp`, `tcp6` | `lsof -b -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn` (3 s timeout, child killed), keeping `127.0.0.1` and `[::1]` | no port: wake `off`, "port lookup failed: <reason>" |
-| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (measured, Test 16) | `lsof -b -F pfl <lock file>` (the deadline's remainder in a hook, 3 s in the doctor's self-test; child killed), the `l` (lock) field for `agy`'s pid. The waker reads every presence lock in one `lsof -b -F pfln -- <each lock file>` (3 s), keeping the files whose `l` field is set for `agy`'s pid, so it can count them with one process per cycle. `lsof` exits 1 when any named file is open by nobody, as the lock files of ended conversations are, and still lists the open ones, so exit 1 with output is an answer; only a timeout, exit 2 or more, or output that does not parse cannot answer (review on #158) | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later: a hook ignores that event; the waker sets `blind`, "presence lock unreadable", for that cycle and does not ring |
+| `ports` | `/proc/<pid>/fd` socket inodes against `/proc/<pid>/net/tcp`, `tcp6` | `lsof -b -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn` (3 s timeout, child killed), keeping `127.0.0.1` and `[::1]` (found `agy`'s listeners on a macOS runner, Test 21) | no port: wake `off`, "port lookup failed: <reason>" |
+| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (measured, Test 16) | `lsof -F pfl <lock file>` (the deadline's remainder in a hook, 3 s in the doctor's self-test; child killed), the `l` (lock) field for `agy`'s pid. **Measured on a GitHub macOS runner, this cannot work:** with `-b`, `lsof` cannot stat a named file and fails; without it, it lists `agy` as the opener but leaves the lock field blank for its `flock` (findings.md, Test 21), so the self-test fails and every launch is wake `off`. A replacement is an open question. The waker reads every presence lock in one `lsof -F pfln -- <each lock file>` (3 s), keeping the files whose `l` field is set for `agy`'s pid, so it can count them with one process per cycle. `lsof` exits 1 when any named file is open by nobody, as the lock files of ended conversations are, and still lists the open ones, so exit 1 with output is an answer; only a timeout, exit 2 or more, or output that does not parse cannot answer (review on #158) | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later: a hook ignores that event; the waker sets `blind`, "presence lock unreadable", for that cycle and does not ring |
 | `liveness` (alive, zombie, start time) | `kill(pid, 0)`; `/proc/<pid>/stat` state and field 22 (clock ticks since boot) | `kill(pid, 0)`; `sysctl` `kern.proc.pid.<pid>` through `ctypes`: `p_stat` (`SZOMB` is a zombie) and `p_starttime` (microseconds since the epoch) | see "Liveness that cannot answer" below; never a deletion |
 | `hook_start` (the hook's own start time, for its deadline) | `/proc/self/stat` field 22 | the same `sysctl` read, on its own pid | the deadline is 2.5 s from when the hook module loads (about 0.1-0.2 s after the process starts) instead of 3 s from the process's start, so the 4.5 s hard limit lands that much late, still before `agy`'s 5 s timeout |
 | `stat` (the shim's size and inode) | `stat -c '%s %i'` | `stat -f '%z %i'` | the shim `exec`s Python, which reads the inbox itself |
@@ -716,9 +716,9 @@ person validates them on a Mac (below).
   a child process takes a `flock` on a temporary file, and the reader must report it held by
   that child, then not held after release. If the test fails, the record gets
   `lock_table: unavailable` with the reason, in the same write that sets wake `off`. This
-  covers an `lsof` that answers wrongly instead of failing. `lsof`'s Darwin support may not
-  report `flock` locks at all, so a blank lock field would read as "not held". That is not
-  verified, and on a Mac this test is what catches it.
+  covers an `lsof` that answers wrongly instead of failing. Darwin's `lsof` does not report
+  `flock` locks: the lock field is blank (measured, findings.md Test 21), and this test is
+  what caught it.
 - **The shim does not fork to choose its `stat`.** The launcher sets `SPANREED_AGY_STAT=gnu` or
   `bsd` in the environment, which hooks inherit (measured on Linux), and the shim branches on
   it. Both forms print `<size> <inode>`, the first two fields of `.fast`, which also carries
@@ -932,8 +932,10 @@ change to any rule below must keep all three.
      - **HTTP** (`GetConversation`, the ring, the probe's calls): 3 s each, at most 2 per cycle.
      - **Subprocesses** (macOS `lsof` for `ports` and `lock_table`, and any other the waker
        runs): 3 s each, at most 1 per cycle after launch. On timeout the child is killed
-       (`SIGKILL`) and reaped. `lsof` runs with `-b`, so it avoids the kernel calls that can
-       block on an unresponsive mount.
+       (`SIGKILL`) and reaped. `lsof` runs with `-b` for `ports`, so it avoids the kernel
+       calls that can block on an unresponsive mount. For a named lock file it runs without
+       `-b`, which on macOS cannot stat a named file at all (Test 21), and the timeout alone
+       bounds it.
      - **The record lock** (`agy/<pid>.lock`): a 1 s wait. A miss skips the cycle; 3 misses in a
        row make wake `blind`, "record lock held". That covers a hook stopped with the lock held,
        as with Ctrl-Z on `agy`.
@@ -1025,7 +1027,7 @@ error). So the hooks keep two values:
    was.
 2. Take `agy/<pid>.lock`, waiting at most 2 s or until the deadline, whichever is sooner. If it
    cannot, print `{}` and stop.
-3. Apply the conversation rule (below). On macOS its `lsof` runs with `-b` and a timeout of
+3. Apply the conversation rule (below). On macOS its `lsof` runs with a timeout of
    whatever is left of the deadline; on timeout the child is killed and the read has failed, so
    the event is ignored. If the event is ignored, first apply the
    **rollback-only path**: if the event's `conversationId` equals `notice_pending`'s and the
@@ -1053,7 +1055,7 @@ write the kernel does not let a signal interrupt, such as one blocked in the dis
 6 of "Not verified yet").
 
 **SessionStart and Stop** follow the same rules: the 3 s deadline, the 4.5 s hard limit, the
-lock wait bounded by both, and `lsof` with `-b` and the deadline's remainder. Their writes
+lock wait bounded by both, and `lsof` with the deadline's remainder. Their writes
 (the conversation, a settlement) are made before the deadline is checked, as in step 4.
 
 **The shim's bound.** The shim runs one `stat` on a local file and one `read` of `.fast`, with no
@@ -1522,9 +1524,11 @@ kept here, with the answer, so the list's numbering stays stable.
     `spanreed agy --doctor`, then `spanreed agy --doctor --pid P` against a launched session,
     on the Mac. Each platform check prints pass or fail by name. **The first thing to look
     at is `lock_table`.** On Linux, `lsof -b` with a named file did not report a lock that was
-    held, and found it without `-b` (measured by #158's reviewer). If Darwin's `-b` does the
-    same, the self-test fails and every launch on a Mac reads `off` with
-    `lock_table: unavailable`. That is fail-safe, but the wake never works there. Not covered
+    held, and found it without `-b` (measured by #158's reviewer). *Measured on a GitHub macOS
+    runner (Test 21):* `-b` fails outright on a named file, and without it the lock field is
+    blank for `agy`'s `flock`, so every launch on a Mac reads `off` with
+    `lock_table: unavailable`. That is fail-safe, but the wake never works there until the lock
+    reader is replaced. `ports` (`lsof -b ... -p`) found `agy`'s two loopback listeners. Not covered
     by the doctor: whether another user can read `agy`'s environment through `ps`.
 16. Any `agy` version but 1.5.28.
 

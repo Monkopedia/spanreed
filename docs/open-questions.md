@@ -583,6 +583,21 @@ acceptance test). Each entry keeps its reasoning and alternatives as the record 
     holds unread announced mail, so it does not wait for the person's next prompt. Costs rings
     that may repeat into a model that keeps ignoring them, so it needs a bound.
 
+- **G20. A lock reader for macOS.** *Open* (first macOS run, [findings.md, Test 21](findings.md#test-21-the-first-agy-run-on-a-macos-runner-2026-12-11)).
+  Darwin's `lsof` does not report `flock` locks, so the designed `lock_table` reader cannot
+  answer. Every Mac launch is wake `off`, with the hooks' conversation-id fallback, so mail
+  waits for the person's next prompt and is never rung. Options:
+  - **Accept it.** macOS sessions get hook delivery only, as designed for an unreadable lock
+    table; the doctor's `lock_table` fails there by name.
+  - **`fcntl(F_GETLK)` plus `lsof` openers.** Without taking a lock, `F_GETLK` asks whether a
+    write lock would conflict. On Darwin an `flock` should conflict and report pid -1, so it
+    says "held" but not by whom; `lsof -F pfn` names the processes that have the file open.
+    Held, with `agy` as the only opener, would read as held by `agy`. Another process with the
+    file open would make it ambiguous, which reads as unreadable. The next macOS run measures
+    the `F_GETLK` half (`agy-platform.txt`).
+  - **Ask `agy`.** Some undocumented `agy` API might report its open conversation directly;
+    none is known.
+
 ## Out-of-scope (for now)
 
 - Persistence across machine reboots
