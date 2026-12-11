@@ -60,7 +60,7 @@ Things still to test, design, or decide.
   running because a worker mid-queue has senders waiting on replies, and stderr on a supervised
   process is usually captured — but if the owner wants the same refusal in both places, this is the
   knob. Pinned by `test_a_log_that_becomes_unwritable_mid_run_keeps_the_line`.
-- **Codex `auto` approves sandbox escapes** (measured 2026-12-10, [findings.md Test 17](findings.md#test-17-does-a-real-codex-worker-run-on-the-bus-and-do-the-three-modes-confine-it-2026-12-10)).
+- **Codex `auto` approves sandbox escapes** (**decided** by the owner 2026-12-10, option (b), [#159 comment](https://github.com/Monkopedia/spanreed/pull/159#issuecomment-7605384705): `auto` keeps approving escalations and file changes, and the log line, preamble, `codex_approvals` docstring, architecture.md and the doctor say plainly that an `auto` worker can leave its sandbox at any sender's request; measured 2026-12-10, [findings.md Test 18](findings.md#test-18-does-a-real-codex-worker-run-on-the-bus-and-do-the-three-modes-confine-it-2026-12-10)).
   On `codex-cli 0.176.0`, an approved `item/commandExecution/requestApproval` for an escalated
   command, and an approved `item/fileChange/requestApproval`, both ran **outside** `workspaceWrite`.
   Writes landed in `$HOME`. `decide()` approves the first whenever the command's `cwd` is inside
@@ -75,16 +75,16 @@ Things still to test, design, or decide.
   `item/started` notification for that item, which arrives just before it, carries
   `changes[].path`. Containment is therefore possible, and the `ask` prompt could show the
   operator the path. Today the operator sees "(v2 file change; params name no path)".
-- **The response to `item/permissions/requestApproval`** (schema-read 2026-12-10, not exercised
+- **The response to `item/permissions/requestApproval`** (**decided** by the owner 2026-12-10, [#159 comment](https://github.com/Monkopedia/spanreed/pull/159#issuecomment-7605384705): answer with an explicit empty grant, `{"permissions": {}}`; schema-read 2026-12-10, not exercised
   live). 0.176.0's `PermissionsRequestApprovalResponse` is `{"permissions": GrantedPermissionProfile,
-  "scope"?}`, with no `decision` field. The worker sends `{"decision": "decline"}`, inferred by
+  "scope"?, "strictAutoReview"?}`, with no `decision` field. The worker sends `{"decision": "decline"}`, inferred by
   analogy with its siblings (`codex_approvals.py`). A plausible decline is to grant nothing:
   `{"permissions": {}}`. How app-server treats the current invalid answer is not known, so it is not
   known whether this fails closed.
-- **`/tmp` is writable in `workspaceWrite`** (*inferred* 2026-12-10 from `thread/start`'s echo:
+- **`/tmp` is writable in `workspaceWrite`** (**decided** by the owner 2026-12-10, [#159 comment](https://github.com/Monkopedia/spanreed/pull/159#issuecomment-7605384705): leave `/tmp` and `$TMPDIR` writable in the confined modes and say so in architecture.md; *inferred* 2026-12-10 from `thread/start`'s echo:
   `excludeSlashTmp: false`, `excludeTmpdirEnvVar: false`). spanreed sends neither flag, so a
-  confined worker can write `/tmp` and `$TMPDIR` as well as `--cwd`. Whether to send them is a
-  design call. Setting them may break tools that need a temp directory.
+  confined worker can write `/tmp` and `$TMPDIR` as well as `--cwd`. Setting them could break
+  tools that need a temp directory.
 - **A Codex worker whose `--cwd` disappears**: it refuses every turn, replies to each sender with
   the reason, and stays on the bus, on the theory that the directory may come back (a worktree
   swapped, a mount that dropped). The alternative is to exit, which is what it does when the

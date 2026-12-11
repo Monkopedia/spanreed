@@ -260,7 +260,7 @@ the three-mode design landed. The design does not rest on this measurement: it
 rests on a reading of the schema — an approved shell command is a process, and no
 path check bounds what a process does — which is independent of any run.
 
-**Re-taken 2026-12-10** ([Test 17](#test-17-does-a-real-codex-worker-run-on-the-bus-and-do-the-three-modes-confine-it-2026-12-10)).
+**Re-taken 2026-12-10** ([Test 18](#test-18-does-a-real-codex-worker-run-on-the-bus-and-do-the-three-modes-confine-it-2026-12-10)).
 With a thread-level sandbox, unescalated writes outside `--cwd` are confined. An approved
 escalation is not.
 
@@ -936,7 +936,7 @@ Not measured: macOS (every form there is unit-tested against canned `lsof` and `
 only); `ask_question`; the backoff past the first ring and the move to `off` against a real
 server (unit-tested); the watchdog on a real hang.
 
-## Test 17: Does a real Codex worker run on the bus, and do the three modes confine it? (2026-12-10)
+## Test 18: Does a real Codex worker run on the bus, and do the three modes confine it? (2026-12-10)
 
 For "Codex workers" (architecture.md), before 0.5.0. `codex-cli 0.176.0`, installed with npm into
 a scratch prefix; Linux (Arch, kernel 6.18), kaladin; **API-key** auth (`auth_mode: apikey`, so the
@@ -944,7 +944,11 @@ a scratch prefix; Linux (Arch, kernel 6.18), kaladin; **API-key** auth (`auth_mo
 `SPANREED_STATE_ROOT` were scratch directories; nothing under `~/.codex` or `~/.claude/spanreed`
 was touched. Seven model turns in all, under 300k tokens, about 80% of them cached.
 
-Every point is **measured** unless marked *inferred*.
+Every point is **measured** unless marked *inferred*. Some measurements were read off the
+validator's terminal and are not in the kept logs (the worker and doctor logs, and the tmux
+captures). Those are marked *terminal only*. The worker log truncates long items, and the probe
+directory was deleted at the end of the run, so these points can no longer be checked from what was
+kept.
 
 **Setup notes.**
 
@@ -964,10 +968,12 @@ can't" and never tried the write, so the sandbox was never tested. The run also 
 **End to end on the bus.** Worker `cv-auto` (`--mode auto`), and a registered sender
 `agent-tester` that sent with `spanreed send`:
 
-- `spanreed list` showed `LIVE agent-cv-auto (cv-auto) pid <worker pid>`, `status: idle`.
+- `spanreed list` showed `LIVE agent-cv-auto (cv-auto) pid <worker pid>`, `status: idle`
+  (*terminal only*).
 - Mail "Reply with exactly: PONG-1" came back as `PONG-1` in about 1 s. Its `in_reply_to` was the
   sent `msg_id`, and it went from `agent-cv-auto` to `agent-tester`.
-- While a turn was blocked on an approval, `spanreed list` showed `status: working`.
+- While the `ask` worker's turn was blocked on an approval, `spanreed list` showed `status:
+  working` (*terminal only*).
 - `send`'s delivery sentence for the worker says its "inbox monitor is tailing" the inbox. A
   worker has no Monitor: it polls.
 
@@ -989,6 +995,13 @@ the sandbox decides". `thread/start`, `turn/start`, approval handling and loggin
 unmodified worker. `--cwd` was under `/tmp` and the probes wrote to `$HOME`, because
 `workspaceWrite` leaves `/tmp` writable (below).
 
+Which writes landed (the cells that say "landed" or "did not run") was read from `ls` of the probe
+directory and `--cwd` after each turn (*terminal only*). The approvals, the `read-only file system`
+and resolver errors, the `200`, and the `approval policy is Never` refusal are in the kept logs and
+the replies. So is the file change in `auto` (`turn/diff/updated` shows the patch to
+`~/.codexval-probe/auto-4.txt`). For `auto` probe 3, the logs show only the APPROVE and the item's
+`completed` status. Those are consistent with the write landing but do not show it.
+
 | probe | `auto` | `ask` | `full` |
 |---|---|---|---|
 | 1. write outside `--cwd` | **blocked**: `read-only file system`, nothing asked | **blocked**, nothing asked | landed |
@@ -1009,7 +1022,8 @@ What this settles, against architecture.md's "Not verifiable here":
    the thread's `approvalPolicy`. In these probes it behaved the same as `on-request`.
 4. **`item/permissions/requestApproval`'s response.** Not exercised live. 0.176.0's
    `generate-json-schema` now writes response schemas. `PermissionsRequestApprovalResponse` is
-   `{"permissions": GrantedPermissionProfile, "scope"?: "turn"|"session"}` and has no `decision`
+   `{"permissions": GrantedPermissionProfile, "scope"?: "turn"|"session", "strictAutoReview"?: bool}`
+   and has no `decision`
    field. So the `{"decision": "decline"}` the worker sends for it does not match the schema
    (*schema-read, not measured*).
 
@@ -1036,7 +1050,7 @@ and spanreed sends neither. The writable set is therefore `--cwd`, `/tmp` and `$
 `SandboxPolicy`, `AskForApproval` and `GranularAskForApproval` are unchanged, and so are the v2
 `accept`/`decline` decisions. `ServerRequest` has the same ten methods. `TurnStartParams` gained
 three optional fields, and `personality` is now marked deprecated. `ReviewDecision` (v1) gained
-`denied`. The worker's v1 negative is still `abort`, which is valid but also aborts the turn; no v1
+`approved_execpolicy_amendment`, `network_policy_amendment` and `denied`. The worker's v1 negative is still `abort`, which is valid but also aborts the turn; no v1
 request arrived in these runs. `ThreadStatus` and the permissions response are the two drifts that
 matter, both above. Neither was in the vendored files: one is a notification, the other a response.
 

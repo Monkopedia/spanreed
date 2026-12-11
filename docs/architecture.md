@@ -323,7 +323,7 @@ wire format:
 
 These were four things about Codex's behaviour that this repository could not settle, because
 `codex` is not installed on the host where it is developed. They were measured on 2026-12-10 against
-`codex-cli 0.176.0` ([findings.md, Test 17](findings.md#test-17-does-a-real-codex-worker-run-on-the-bus-and-do-the-three-modes-confine-it-2026-12-10)):
+`codex-cli 0.176.0` ([findings.md, Test 18](findings.md#test-18-does-a-real-codex-worker-run-on-the-bus-and-do-the-three-modes-confine-it-2026-12-10)):
 
 1. **Whether the granular booleans mean what their names suggest.** For `sandbox_approval`, yes:
    with `true`, an escalation was put to the operator, not granted. The other four booleans were
@@ -333,13 +333,14 @@ These were four things about Codex's behaviour that this repository could not se
 3. **Whether the granular `approvalPolicy` is applied at all.** `thread/start` echoes it back as
    the thread's policy, and in the probes it behaved the same as `on-request`.
 4. **Whether `item/permissions/requestApproval`'s decision enum is accepted.** No, per 0.176.0's
-   schema, though this was not exercised live. The response is `{"permissions": ..., "scope"?}`,
-   with no `decision` field. Tracked in open-questions.md.
+   schema, though this was not exercised live. The response is `{"permissions": ...,
+   "scope"?, "strictAutoReview"?}`, with no `decision` field. The owner has decided the answer:
+   an empty grant, `{"permissions": {}}` (open-questions.md).
 
 The 2026-09-17 measurement has been re-taken against a thread with a sandbox: unescalated writes
 are confined. The same run measured that an **approved** escalation or file change runs outside the
-sandbox. Under `auto`, `decide()` approves both (see open-questions.md, "Codex `auto` approves
-sandbox escapes").
+sandbox. Under `auto`, `decide()` approves both. The owner has decided to keep that and to document
+it (open-questions.md, "Codex `auto` approves sandbox escapes").
 
 ### What spanreed does NOT claim
 
