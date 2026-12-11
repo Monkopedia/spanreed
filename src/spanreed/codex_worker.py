@@ -147,8 +147,8 @@ OBSERVED_STATUS: dict[str, Status] = {
     "idle": "idle",
     "completed": "idle",
 }
-"""Codex thread status → bus status. Shape unverified; unknown values are logged
-and ignored rather than guessed at."""
+"""Codex thread status → bus status, keyed by ``ThreadStatus.type``. Unknown
+values are logged and ignored rather than guessed at."""
 
 FULL_ACCESS_BANNER = (
     "!!! MODE=full: sandbox=danger-full-access, approvalPolicy=never. This worker runs "
@@ -1249,6 +1249,13 @@ class CodexWorker:
         status, this is the thread reporting its own transition.
         """
         raw = params.get("status")
+        # codex-cli 0.176.0 sends a ThreadStatus OBJECT, {"type": "active",
+        # "activeFlags": [...]} (ServerNotification.json). Reading only a bare
+        # string left every real transition unmapped (findings.md, Test 17).
+        # A bare string is still accepted; activeFlags is not read, because
+        # waiting on an approval is still working.
+        if isinstance(raw, dict):
+            raw = cast("dict[str, object]", raw).get("type")
         key = raw if isinstance(raw, str) else ""
         status = OBSERVED_STATUS.get(key)
         if status is None:

@@ -204,10 +204,16 @@ Two qualifications this section originally lacked. First, *observed* only works 
 the socket — see "The idle read" below. Second, the mapping is not free: Codex reports two states
 and the bus has four, and a worker has no human to need, so `active`→`working` and `idle`→`idle` is
 the whole map; `needs_input` and `blocked` are unreachable for a Codex worker. A value outside the
-map is logged and ignored rather than guessed at. Because the notification's exact payload shape is
-not in either vendored schema (they cover requests, not notifications), the worker also sets
-`working`/`idle` around each turn itself as a floor — an observed transition overwrites that
-whenever one arrives, so the authoritative source still wins where it exists.
+map is logged and ignored rather than guessed at. The worker also sets `working`/`idle` around each
+turn itself as a floor. An observed transition overwrites that whenever one arrives, so the
+authoritative source still wins where it exists.
+
+The payload's `status` is a `ThreadStatus` **object** with the state in `type`, for example
+`{"type": "active", "activeFlags": ["waitingOnApproval"]}`. That is from `ServerNotification.json`
+in codex-cli 0.176.0 and was measured live (findings.md, Test 17, added by #159).
+The worker reads `type` and ignores `activeFlags`: waiting on an approval is still `working`. A bare
+string is also accepted. Until 2026-12-10 the worker read only a bare string, so on a real server
+every transition was logged `(unmapped)` and only the floor ever moved the registry.
 
 **Quota is observable.** `account/rateLimits/updated` arrives unprompted during a turn. A worker
 burning the owner's ChatGPT allowance can say so on the bus instead of failing opaquely later. v1
