@@ -319,27 +319,28 @@ wire format:
   output, because a diagnostic read as evidence for a path it never ran is this
   project's most expensive recurring mistake.
 
-### Not verifiable here
+### Not verifiable here — since measured
 
-Four things about Codex's behaviour that this repository cannot settle, because
-`codex` is not installed on the host where it is developed. `spanreed codex
---doctor` exists to answer them on a machine where it is.
+These were four things about Codex's behaviour that this repository could not settle, because
+`codex` is not installed on the host where it is developed. They were measured on 2026-12-10 against
+`codex-cli 0.176.0` ([findings.md, Test 18](findings.md#test-18-does-a-real-codex-worker-run-on-the-bus-and-do-the-three-modes-confine-it-2026-12-10)):
 
-1. **Whether the granular booleans mean what their names suggest.** The schema
-   types them and does not describe them. If `sandbox_approval: true` grants
-   rather than asks, `ask` is the most permissive confined mode. Highest-risk
-   unknown here.
-2. **Whether app-server honours the thread-level `sandbox`** now that it is sent.
-3. **Whether the granular `approvalPolicy` is applied at all**, as opposed to
-   accepted and ignored.
-4. **Whether `item/permissions/requestApproval`'s decision enum is accepted** —
-   it is still inferred by analogy with its siblings, since `ServerRequest.json`
-   defines requests and carries no response enum for it.
+1. **Whether the granular booleans mean what their names suggest.** For `sandbox_approval`, yes:
+   with `true`, an escalation was put to the operator, not granted. The other four booleans were
+   not exercised.
+2. **Whether app-server honours the thread-level `sandbox`.** Yes. Unescalated writes outside
+   `--cwd` failed with `read-only file system`, and network was refused, in `ask` and `auto`.
+3. **Whether the granular `approvalPolicy` is applied at all.** `thread/start` echoes it back as
+   the thread's policy, and in the probes it behaved the same as `on-request`.
+4. **Whether `item/permissions/requestApproval`'s decision enum is accepted.** No, per 0.176.0's
+   schema, though this was not exercised live. The response is `{"permissions": ...,
+   "scope"?, "strictAutoReview"?}`, with no `decision` field. The owner has decided the answer:
+   an empty grant, `{"permissions": {}}` (open-questions.md).
 
-And one about this project rather than Codex: **the 2026-09-17 measurement that
-motivated the three-mode redesign has not been re-taken since the doctor was
-fixed.** It was made with no thread-level sandbox, so what it showed is what
-that configuration predicts. The position above does not depend on it.
+The 2026-09-17 measurement has been re-taken against a thread with a sandbox: unescalated writes
+are confined. The same run measured that an **approved** escalation or file change runs outside the
+sandbox. Under `auto`, `decide()` approves both. The owner has decided to keep that and to document
+it (open-questions.md, "Codex `auto` approves sandbox escapes").
 
 ### What spanreed does NOT claim
 

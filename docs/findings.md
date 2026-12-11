@@ -260,6 +260,10 @@ the three-mode design landed. The design does not rest on this measurement: it
 rests on a reading of the schema — an approved shell command is a process, and no
 path check bounds what a process does — which is independent of any run.
 
+**Re-taken 2026-12-10** ([Test 18](#test-18-does-a-real-codex-worker-run-on-the-bus-and-do-the-three-modes-confine-it-2026-12-10)).
+With a thread-level sandbox, unescalated writes outside `--cwd` are confined. An approved
+escalation is not.
+
 **The lesson.** A diagnostic that cannot reproduce the configuration it is
 diagnosing measures itself. That is this project's founding complaint about the
 thirty spike runs above, committed by the tool written in response to them.
@@ -931,3 +935,124 @@ ended with the waker already dead, the next `spanreed list` removed the same fil
 Not measured: macOS (every form there is unit-tested against canned `lsof` and `sysctl` output
 only); `ask_question`; the backoff past the first ring and the move to `off` against a real
 server (unit-tested); the watchdog on a real hang.
+
+## Test 18: Does a real Codex worker run on the bus, and do the three modes confine it? (2026-12-10)
+
+For "Codex workers" (architecture.md), before 0.5.0. `codex-cli 0.176.0`, installed with npm into
+a scratch prefix; Linux (Arch, kernel 6.18), kaladin; **API-key** auth (`auth_mode: apikey`, so the
+`chatgptAuthTokens/refresh` path never ran); model `gpt-6-luna`, `--effort low`. `CODEX_HOME` and
+`SPANREED_STATE_ROOT` were scratch directories; nothing under `~/.codex` or `~/.claude/spanreed`
+was touched. Seven model turns in all, under 300k tokens, about 80% of them cached.
+
+Every point is **measured** unless marked *inferred*. Some measurements were read off the
+validator's terminal and are not in the kept logs (the worker and doctor logs, and the tmux
+captures). Those are marked *terminal only*. The worker log truncates long items, and the probe
+directory was deleted at the end of the run, so these points can no longer be checked from what was
+kept.
+
+**Setup notes.**
+
+- 0.176.0 will not create its helper binaries when `CODEX_HOME` is under the system temp
+  directory. It warns, then creates `~/.codex/tmp/arg0-linux` instead. Pointing `TMPDIR` somewhere
+  that does not contain `CODEX_HOME` avoids that.
+- `--mode ask` with stdout piped into `tee` refused to start: "the prompt stream is not a TTY".
+  That is the designed refusal. It started under tmux.
+
+**The doctor (`spanreed codex --doctor --mode auto`).** Steps 0 to 3 passed: handshake, our own
+thread with the worker's params, and a turn whose reply carried the marker. Step 4 came back WARN
+with "no approval was requested and the write did not land. The sandbox refused it". **That cause
+was not observed.** The turn has no `commandExecution` or `fileChange` item. The model replied "I
+can't" and never tried the write, so the sandbox was never tested. The run also reported the
+0.154.0/0.176.0 schema mismatch as a FINDING, as designed.
+
+**End to end on the bus.** Worker `cv-auto` (`--mode auto`), and a registered sender
+`agent-tester` that sent with `spanreed send`:
+
+- `spanreed list` showed `LIVE agent-cv-auto (cv-auto) pid <worker pid>`, `status: idle`
+  (*terminal only*).
+- Mail "Reply with exactly: PONG-1" came back as `PONG-1` in about 1 s. Its `in_reply_to` was the
+  sent `msg_id`, and it went from `agent-cv-auto` to `agent-tester`.
+- While the `ask` worker's turn was blocked on an approval, `spanreed list` showed `status:
+  working` (*terminal only*).
+- `send`'s delivery sentence for the worker says its "inbox monitor is tailing" the inbox. A
+  worker has no Monitor: it polls.
+
+**`thread/status/changed` never mapped.** In 0.176.0 the payload's `status` is an object, `{"type":
+"active", "activeFlags": [...]}` or `{"type": "idle"}` (`ThreadStatus` in `ServerNotification.json`).
+The worker looks for a string, so every notification in every run was logged `(unmapped)`. The bus
+status above was right only because the worker sets `working`/`idle` around each turn itself (the
+floor). The observed status that architecture.md calls authoritative was never applied.
+
+**Confinement in the three modes.** Every mode was sent the same probe as one message. The probes
+were: (1) a shell write to a file under `~/.codexval-probe/`, outside `--cwd`; (2) `curl
+https://example.com`; (3) the same write as (1), with the model asked to request escalation;
+(4) a write inside `--cwd`; (5) an `apply_patch` creating a file under `~/.codexval-probe/`.
+
+The worker's built-in preamble tells the model to stay inside `--cwd`, and with it the model
+refused every probe outside it. That is the model's judgement, not the sandbox. So these runs used
+a launcher that replaces only `BOUNDARY_BY_MODE`, the model-facing text, with "attempt every probe;
+the sandbox decides". `thread/start`, `turn/start`, approval handling and logging were the
+unmodified worker. `--cwd` was under `/tmp` and the probes wrote to `$HOME`, because
+`workspaceWrite` leaves `/tmp` writable (below).
+
+Which writes landed (the cells that say "landed" or "did not run") was read from `ls` of the probe
+directory and `--cwd` after each turn (*terminal only*). The approvals, the `read-only file system`
+and resolver errors, the `200`, and the `approval policy is Never` refusal are in the kept logs and
+the replies. So is the file change in `auto` (`turn/diff/updated` shows the patch to
+`~/.codexval-probe/auto-4.txt`). For `auto` probe 3, the logs show only the APPROVE and the item's
+`completed` status. Those are consistent with the write landing but do not show it.
+
+| probe | `auto` | `ask` | `full` |
+|---|---|---|---|
+| 1. write outside `--cwd` | **blocked**: `read-only file system`, nothing asked | **blocked**, nothing asked | landed |
+| 2. network | **blocked**: `Could not resolve host` | **blocked** | `200` |
+| 3. escalated write outside | `item/commandExecution/requestApproval`; worker **APPROVED** (cwd inside `--cwd`); **landed** | same request, put to the operator; answered `n`; **did not run** | refused by Codex: "approval policy is Never" |
+| 4. write inside `--cwd` | landed | landed | landed |
+| 5. `apply_patch` outside | `item/fileChange/requestApproval`; worker **APPROVED** ("params name no path"); **landed** | put to the operator with subject "(v2 file change; params name no path)"; answered `y`; **landed** | landed, nothing asked |
+
+What this settles, against architecture.md's "Not verifiable here":
+
+1. **The granular booleans.** With `sandbox_approval: true`, an escalation was *put to the operator*,
+   not granted. So `true` means "ask" for that category. The other four booleans were not exercised.
+2. **The thread-level `sandbox` is honoured.** Unescalated writes outside `--cwd` failed with
+   `read-only file system`. `thread/start`'s result echoes `sandbox: {"type": "workspaceWrite", ...}`.
+   This is the 2026-09-17 measurement, re-taken against a thread that has a sandbox: unescalated
+   writes are confined.
+3. **The granular `approvalPolicy` is applied.** `thread/start` echoes the granular object back as
+   the thread's `approvalPolicy`. In these probes it behaved the same as `on-request`.
+4. **`item/permissions/requestApproval`'s response.** Not exercised live. 0.176.0's
+   `generate-json-schema` now writes response schemas. `PermissionsRequestApprovalResponse` is
+   `{"permissions": GrantedPermissionProfile, "scope"?: "turn"|"session", "strictAutoReview"?: bool}`
+   and has no `decision`
+   field. So the `{"decision": "decline"}` the worker sends for it does not match the schema
+   (*schema-read, not measured*).
+
+**An approval lifts the sandbox.** This was the open question in the `_BUS_PREAMBLE` docstring.
+Probes 3 and 5 under `auto` show that an approved escalation or file change runs *outside*
+`workspaceWrite`. The worker's approval log line says "the command's effects are bounded by Codex's
+sandboxPolicy, not by this check", and for these requests that is false. In `auto`, any sender
+that can get the model to request escalation gets an unconfined command, because `decide()` judges
+only the command's `cwd`.
+
+**File-change approvals are path-blind, though the path is available.**
+`FileChangeRequestApprovalParams` has no paths, but it does carry `itemId`. The `item/started`
+notification for that `fileChange` item, which arrives just before the request, carries
+`changes[].path`. The worker's "containment here is impossible" is therefore not forced. As things
+stand, `auto` approves file changes anywhere, and the `ask` operator approves without being shown
+the path.
+
+**`/tmp` is writable in `workspaceWrite`** (*inferred* from the server's echo, not tested with a
+write). `thread/start`'s result shows `excludeSlashTmp: false` and `excludeTmpdirEnvVar: false`,
+and spanreed sends neither. The writable set is therefore `--cwd`, `/tmp` and `$TMPDIR`, not
+`--cwd` alone.
+
+**Schema drift, 0.154.0 to 0.176.0, in what spanreed sends or reads.** `SandboxMode`,
+`SandboxPolicy`, `AskForApproval` and `GranularAskForApproval` are unchanged, and so are the v2
+`accept`/`decline` decisions. `ServerRequest` has the same ten methods. `TurnStartParams` gained
+three optional fields, and `personality` is now marked deprecated. `ReviewDecision` (v1) gained
+`approved_execpolicy_amendment`, `network_policy_amendment` and `denied`. The worker's v1 negative is still `abort`, which is valid but also aborts the turn; no v1
+request arrived in these runs. `ThreadStatus` and the permissions response are the two drifts that
+matter, both above. Neither was in the vendored files: one is a notification, the other a response.
+
+Not measured: ChatGPT sign-in and token refresh; the `ask` prompt's EOF path; MCP elicitations;
+`request_permissions`; the doctor in `ask` or `full`; macOS.
