@@ -257,23 +257,28 @@ command and an approved file change both wrote outside `writableRoots`
 (findings.md, Test 18). In `auto` the worker approves every command whose `cwd`
 is inside `--cwd`, escalated or not, and every v2 file change, which names no
 path. So any sender that can get the model to ask for escalation gets an
-unconfined command. The owner decided on 2026-12-10 (#159) to keep this and
-state it, rather than decline escalations. The same sentence is in the approval
-log line, the `auto` preamble the model reads, and the doctor's step 4. In `ask`
-the same requests go to the operator, and one they approve runs outside the
-sandbox in the same way.
+unconfined command. The owner's chosen option (2026-12-10, quoted in
+[#162](https://github.com/Monkopedia/spanreed/pull/162#issuecomment-7605753138)): "Keep, document it: Keep approving; fix the log line and docs to
+say an auto worker can leave its sandbox on any sender's request." The same
+sentence is in the approval log line, the `auto` preamble the model reads, the
+`--mode` help and the doctor's step 4. In `ask` the same requests go to the
+operator, and one they approve runs outside the sandbox in the same way.
 
 **`/tmp` and `$TMPDIR` are writable in both confined modes.** spanreed sends
 neither `excludeSlashTmp` nor `excludeTmpdirEnvVar`, and `thread/start`'s result
 echoes both as `false`, so the writable set is `--cwd`, `/tmp` and `$TMPDIR`,
-not `--cwd` alone. This was decided by the owner on 2026-12-10 (#159): the paths
-stay writable, because tools need a temp directory, and the preambles say so.
-It is inferred from the server's echo and was not tested with a write.
+not `--cwd` alone. The owner's chosen option (2026-12-10, quoted in
+[#162](https://github.com/Monkopedia/spanreed/pull/162#issuecomment-7605753138)): "Leave /tmp writable (many tools need a temp dir) and say so in the
+docs." The confined preambles say so too. That the paths are writable is
+inferred from the server's echo and was not tested with a write.
 
 **`item/permissions/requestApproval` gets an empty grant, `{"permissions": {}}`,
-in every mode** (owner decision, 2026-12-10, #159). The 0.176.0 response schema
-has no `decision` field. The request is not put to the operator even in `ask`,
-because the answer would be the same whatever they said.
+in every mode**. The owner's chosen option (2026-12-10, quoted in [#162](https://github.com/Monkopedia/spanreed/pull/162#issuecomment-7605753138)):
+"Answer permissions requests with an explicit empty grant `{"permissions": {}}`."
+The 0.176.0 response schema has no `decision` field. On `ask` he added
+([#162](https://github.com/Monkopedia/spanreed/pull/162#issuecomment-7605646031)): "In `ask` mode, don't prompt the operator on
+`item/permissions/requestApproval`. Decline it with the empty grant and log the
+decline."
 
 **Both levels are sent.** `thread/start` takes `sandbox` (a `SandboxMode` enum)
 and `turn/start` takes `sandboxPolicy` (an object with `writableRoots`). Sending

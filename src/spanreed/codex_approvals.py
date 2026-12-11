@@ -222,9 +222,10 @@ def _has_unresolved_symlink(resolved: Path) -> bool:
 
 
 SANDBOX_ESCAPE = "an --mode auto worker can leave its sandbox at any sender's request"
-"""The sentence every surface that describes ``auto`` approvals must carry
-(owner decision, 2026-12-10, #159): the approval log line, the worker's
-preamble, and through them anything an operator or the model reads."""
+"""The sentence that carries out the owner's choice (2026-12-10, #162): "fix the
+log line and docs to say an auto worker can leave its sandbox on any sender's
+request". Shared so the log line, the preamble, the help and the doctor cannot
+drift apart."""
 
 
 def decide(root: Path, method: str, params: object) -> Decision:
