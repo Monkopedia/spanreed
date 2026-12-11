@@ -117,6 +117,8 @@ def test_marker_is_the_inbox_last_line_before_the_row(store: StateStore, tmp_pat
     )
     prepared = _prepare(store, tmp_path)
     assert prepared.record.announced_through == "m-old"
+    # Pre-launch mail was never announced, so it is never re-announced (G19).
+    assert prepared.record.reannounce_checked == "m-old"
 
 
 def test_untested_version_warns_and_continues(store: StateStore, tmp_path: Path) -> None:

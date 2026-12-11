@@ -12,6 +12,7 @@ environment variable.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import os
@@ -228,8 +229,24 @@ def recv_messages(
     With ``since_msg_id``, returns only messages after that id. With an unknown
     cursor, returns everything (fail-safe — better than silently dropping mail).
     """
-    msgs = StateStore().recv_messages(agent_id=agent_id, since_msg_id=since_msg_id)
+    store = StateStore()
+    msgs = store.recv_messages(agent_id=agent_id, since_msg_id=since_msg_id)
+    if msgs:
+        _note_agy_read(store, agent_id, msgs[-1].msg_id)
     return [m.model_dump(mode="json") for m in msgs]
+
+
+def _note_agy_read(store: StateStore, agent_id: str, msg_id: str) -> None:
+    """In an ``agy`` session, record how far its own agent has read, for the hooks'
+    re-announcement check (G19). Only this server writes it. A failed write only
+    risks one extra reminder, so it never fails the read."""
+    from spanreed.identity import agy_session
+
+    session = agy_session()
+    if session is None or session[1] != agent_id:
+        return
+    with contextlib.suppress(OSError):
+        store.agy.write_read_marker(session[0], msg_id)
 
 
 @_tool

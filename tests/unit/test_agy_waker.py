@@ -285,6 +285,15 @@ class TestRinging:
         live.cycle()
         assert live.server.rings() == []
 
+    def test_announced_but_unread_mail_never_rings(self, live: Rig) -> None:
+        """G19 (#171): the re-announcement waits for the next turn; the waker never
+        rings for mail that was announced, read or not."""
+        m = live.mail()
+        live.commit(m)
+        for _ in range(3):
+            live.cycle(30.0)
+        assert live.server.rings() == []
+
     def test_a_running_turn_is_not_rung(self, live: Rig) -> None:
         live.server.run_state = "RUN_STATE_RUNNING"
         live.mail()

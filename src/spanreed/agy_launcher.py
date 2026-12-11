@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import NoReturn, TextIO
 
 from spanreed import agy_platform
+from spanreed.agy_hooks import INBOX_START
 from spanreed.agy_record import AgyRecord, last_msg_id
 from spanreed.protocol import AgyRow, validate_agent_id
 from spanreed.store import AgentIdHeld, StateStore
@@ -172,7 +173,9 @@ def prepare(
         # Read before the row is written: mail from before the launch is not
         # replayed, and mail landing between the row write and the waker's first
         # read is past the marker (architecture.md, step 5).
-        announced_through=last_msg_id(store.inbox_path(agent_id)),
+        announced_through=(start := last_msg_id(store.inbox_path(agent_id))),
+        # The launch point: no reminder lists anything at or before it (G19).
+        reannounce_checked=start if start is not None else INBOX_START,
     )
     try:
         store.agy.write_token(pid, token)

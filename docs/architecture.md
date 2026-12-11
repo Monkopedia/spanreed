@@ -687,7 +687,7 @@ person validates them on a Mac (below).
 | Check (as `--doctor` names it) | Linux (measured unless noted) | macOS (designed, not measured) | If it cannot answer |
 |---|---|---|---|
 | `ports` | `/proc/<pid>/fd` socket inodes against `/proc/<pid>/net/tcp`, `tcp6` | `lsof -b -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn` (3 s timeout, child killed), keeping `127.0.0.1` and `[::1]` (found `agy`'s listeners on a macOS runner, Test 21) | no port: wake `off`, "port lookup failed: <reason>" |
-| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (measured, Test 16) | `lsof -F pfl <lock file>` (the deadline's remainder in a hook, 3 s in the doctor's self-test; child killed), the `l` (lock) field for `agy`'s pid. **Measured on a GitHub macOS runner, this cannot work:** with `-b`, `lsof` cannot stat a named file and fails; without it, it lists `agy` as the opener but leaves the lock field blank for its `flock` (findings.md, Test 21), so the self-test fails and every launch is wake `off`. A replacement is an open question. The waker reads every presence lock in one `lsof -F pfln -- <each lock file>` (3 s), keeping the files whose `l` field is set for `agy`'s pid, so it can count them with one process per cycle. `lsof` exits 1 when any named file is open by nobody, as the lock files of ended conversations are, and still lists the open ones, so exit 1 with output is an answer; only a timeout, exit 2 or more, or output that does not parse cannot answer (review on #158) | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later: a hook ignores that event; the waker sets `blind`, "presence lock unreadable", for that cycle and does not ring |
+| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (measured, Test 16) | `fcntl(F_GETLK)` on the lock file, in-process: it asks whether a write lock would conflict, without taking one. Then, if it is locked, `lsof -F pfn -- <lock file>` (no `-b`; the deadline's remainder in a hook, 3 s in the doctor's self-test; child killed) for the processes that have it open. The lock is `agy`'s when `F_GETLK` says it is locked **and** `agy` is the one process with it open; locked with another process also having it open cannot be told, so it cannot answer (owner decision, [#171](https://github.com/Monkopedia/spanreed/issues/171)). **Measured on a GitHub macOS runner:** `F_GETLK` reports `agy`'s `flock` as a write lock with pid -1 (an `flock` has no owning pid), and `lsof` lists `agy` as the only opener (findings.md, Test 22). `lsof`'s own lock field is blank for an `flock`, and `lsof -b` cannot stat a named file at all (Test 21), so neither is used. The waker reads every presence lock the same way: `F_GETLK` on each, then one `lsof -F pfn -- <each locked file>` (3 s), so one process per cycle. `lsof` exits 1 when any named file is open by nobody and still lists the open ones, so exit 1 with output is an answer; only a timeout, exit 2 or more, or output that does not parse cannot answer (review on #158) | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later: a hook ignores that event; the waker sets `blind`, "presence lock unreadable", for that cycle and does not ring |
 | `liveness` (alive, zombie, start time) | `kill(pid, 0)`; `/proc/<pid>/stat` state and field 22 (clock ticks since boot) | `kill(pid, 0)`; `sysctl` `kern.proc.pid.<pid>` through `ctypes`: `p_stat` (`SZOMB` is a zombie) and `p_starttime` (microseconds since the epoch) | see "Liveness that cannot answer" below; never a deletion |
 | `hook_start` (the hook's own start time, for its deadline) | `/proc/self/stat` field 22 | the same `sysctl` read, on its own pid | the deadline is 2.5 s from when the hook module loads (about 0.1-0.2 s after the process starts) instead of 3 s from the process's start, so the 4.5 s hard limit lands that much late, still before `agy`'s 5 s timeout |
 | `stat` (the shim's size and inode) | `stat -c '%s %i'` | `stat -f '%z %i'` | the shim `exec`s Python, which reads the inbox itself |
@@ -716,9 +716,9 @@ person validates them on a Mac (below).
   a child process takes a `flock` on a temporary file, and the reader must report it held by
   that child, then not held after release. If the test fails, the record gets
   `lock_table: unavailable` with the reason, in the same write that sets wake `off`. This
-  covers an `lsof` that answers wrongly instead of failing. Darwin's `lsof` does not report
-  `flock` locks: the lock field is blank (measured, findings.md Test 21), and this test is
-  what caught it.
+  covers a reader that answers wrongly instead of failing. Darwin's `lsof` does not report
+  `flock` locks in its lock field (measured, findings.md Test 21), and this test is what
+  caught it; the macOS reader above replaced it.
 - **The shim does not fork to choose its `stat`.** The launcher sets `SPANREED_AGY_STAT=gnu` or
   `bsd` in the environment, which hooks inherit (measured on Linux), and the shim branches on
   it. Both forms print `<size> <inode>`, the first two fields of `.fast`, which also carries
@@ -742,7 +742,7 @@ person validates them on a Mac (below).
   Mail is not lost by either, only possibly announced out of sight. It stays in the inbox for
   `recv_messages`.
 - **`lsof` is the only process a hook starts on macOS.** The conversation rule runs it on every
-  Python-path hook event, inside the deadline. The hook's other macOS reads, its session's
+  Python-path hook event whose lock file `F_GETLK` reports locked, inside the deadline. The hook's other macOS reads, its session's
   liveness for the parent check and its own start time, are in-process `sysctl` calls, with no
   fork. How long `lsof` takes is not measured. If it is too slow, the hook misses its deadline,
   and the mail waits for the next call: a delay, never a false delivery.
@@ -893,6 +893,11 @@ change to any rule below must keep all three.
      way, or a subagent's turn if subagents fire hooks under their own id, could then commit a
      notice. A hook's own failed lock read does not trigger this; that event is ignored.
    - **Every other event rolls the notice back or is ignored**, and neither moves the marker.
+   - **A re-announcement (G19) is an ordinary notice.** It is injected, recorded pending and
+     committed or rolled back by exactly the rules above, so it moves the marker only as any
+     notice does. The read marker (`agy/<pid>.read`) is written only by the session's MCP server,
+     and `reannounce_checked` only by the hooks; neither ever moves `announced_through`, so the
+     marker still has one writer.
    - **A settlement is written before anything else can fail.** Step 4 writes the rollback or
      commit to the record at once, under the lock, whatever the deadline says. So a hook that
      later misses its deadline, or is killed after step 4, cannot leave a rolled-back notice on
@@ -972,6 +977,12 @@ change to any rule below must keep all three.
    - **The conversation check holds the ring** only under `held` (the lock not held, or the
      wrong number of locks), which is not live.
    - **A broken hook** never commits, so its rings run out.
+   - **A re-announcement adds no ring and no loop** (G19). The waker's ring rule counts only
+     lines past `announced_through`, and announced mail is not past it, read or not. The hooks
+     re-announce a message at most once: `reannounce_checked` is set in the same write that
+     records the reminder, every later reminder lists only lines past it, and a reminder never
+     recorded is retried only at the next turn's first call, which something other than the
+     reminder must start.
    - The other states in which mail waits are not `on` either: `starting`, `no_conversation`,
      `held`, `blind`, `stalled`, `off` and `waker_dead`. A wake value a reader does not know
      counts as not live (protocol.md).
@@ -982,7 +993,8 @@ change to any rule below must keep all three.
    `stalled`, which is not live (G18; "How wake is chosen").
 3. **The shim never skips an event that the Python hook would deliver on.**
    - **The Python hook skips only** when `notice_pending` is `null`, `inbox_size_seen` is not
-     `null`, and the inbox file's size and inode equal it. `inbox_size_seen` is the byte offset
+     `null`, `reannounce_checked` equals `announced_through` (no G19 check is due), and the
+     inbox file's size and inode equal it. `inbox_size_seen` is the byte offset
      just past the last complete line that the hook **read**, taken from that read itself and
      never from a later `stat`, together with the file's inode. It is written only in the record
      write that brings the marker, pending or committed, to that offset. Inboxes are
@@ -990,7 +1002,9 @@ change to any rule below must keep all three.
    - **`.fast`**, while `notice_pending` is `null`, holds that same size and inode, an older
      value, or nothing. It is emptied before any record write that sets a pending notice or
      sets `inbox_size_seen` to `null`. It is written only after a record write that leaves
-     `notice_pending` `null` and `inbox_size_seen` set.
+     `notice_pending` `null`, `inbox_size_seen` set and no G19 check due. A check falls due
+     only in a write that commits a notice, which `.fast` was already emptied for when that
+     notice was recorded pending, so the shim never skips while a reminder may be owed.
      - **An older value** is left when a crash falls between a record write that raised
        `inbox_size_seen` and the `.fast` write. It is smaller than the file, which cannot shrink
        back to it, so it never matches. A recreated file has a new inode.
@@ -1117,7 +1131,8 @@ until that turn: the waker treats pending lines as undelivered, so an idle conve
 stuck pending notice is rung, and the turn that ring starts settles it.
 
 **Every state is in the record, and each field has one owner.** The hooks (PreInvocation and
-Stop) own `announced_through`, `notice_pending`, `inbox_size_seen` and `.fast`. The waker owns
+Stop) own `announced_through`, `notice_pending`, `inbox_size_seen`, `reannounce_checked` and
+`.fast`. The session's MCP server owns `agy/<pid>.read` (G19), which the hooks only read. The waker owns
 `last_ring_at` and `rings_undelivered`, with one exception: `rings_undelivered` goes back to 0
 when a hook commits, and also, by whichever writer sees it, whenever nothing is past the marker
 and nothing is pending. Every change is a read-modify-write of the whole record under `agy/<pid>.lock`, so a
@@ -1127,6 +1142,46 @@ is not replayed (the same as a Claude session's `tail -n 0`), and mail that land
 row write and the waker's first read is not missed. `null` means the inbox was empty at launch,
 so every line is new. If the marker's `msg_id` is no longer in the inbox (the file was
 rewritten), every line is treated as new and the note says so.
+
+**Re-announcing unread mail (G19, owner decision [#171](https://github.com/Monkopedia/spanreed/issues/171)).**
+A committed notice means the model saw the mail's ids, not that it fetched the mail. Live runs
+saw Gemini 3.6 Flash pass over a mid-turn notice and end the turn (findings.md, Tests 20 and
+21). So the hooks check, once per committed marker, whether the agent has read it:
+
+- **What "read" means.** In an `agy` session, the session's own MCP server writes
+  `agy/<pid>.read` whenever `recv_messages` returns messages for the session's own agent: the
+  last `msg_id` returned. It is the only writer, the hooks only read it, and it never touches the
+  record. A failed write costs at most one extra reminder.
+- **When.** While `announced_through` differs from `reannounce_checked`, the check is due. Any
+  PreInvocation with nothing new to announce marks it done if the read marker is at or past
+  `announced_through` (usually by the call right after the notice, since the model fetches in
+  between). If it is still behind at the **first call of the next turn** (`invocationNum` 0), that
+  call's notice is a reminder, and its record write (step 8) marks the check done. The reminder
+  is otherwise an ordinary notice: pending, then committed or rolled back.
+- **What a reminder lists.** Only lines past a **floor**: the later of the read marker and
+  `reannounce_checked`, the marker already checked. The launcher sets `reannounce_checked` to the
+  launch point (the inbox's last line, or `""` for an empty inbox), so nothing from before the
+  launch is ever listed. The floor is also its `since_msg_id`. A read marker that is missing,
+  corrupt, or not a line of this inbox (from another inbox, or a reused pid's) is ignored. A
+  `reannounce_checked` that is not in the inbox (rewritten), or is `null` (a record from before
+  this rule, whose launch point is unknown), cannot place the floor, so that check is marked done
+  with no reminder, and the marker it finds becomes the floor for later checks. The reminder's
+  first line says which lines are re-announced (through `announced_through`) and that any after it
+  are new.
+- **Once per message.** The check is done in step 8's write, so a later turn never shows it again,
+  whether the reminder is committed, rolled back or read; and the next check's floor is at least
+  this `announced_through`, so no message at or before it is re-announced again. A line first
+  announced inside a reminder (past `announced_through`) may be re-announced once, later. Only a
+  reminder that was never recorded (a late hook, step 6 or 8) is tried again at the next turn. A
+  property test runs random sequences of mail, calls, commits and rollbacks, reads, `/clear`, late
+  hooks and a corrupt `.read`, and checks that no message is re-announced twice and no pre-launch
+  message ever.
+- **Never a ring.** The waker rings only for lines past `announced_through`. Announced but
+  unread mail is not past it, so the reminder waits for the next turn the person or other mail
+  starts.
+- **The cost.** While the check is due, `.fast` is not written, so each remaining call of that
+  turn runs the Python hook (about 0.1 s, G16) instead of the shim. It ends at the next turn's
+  first call at the latest.
 
 **When the waker rings.** Every 2 s it reads `runState` (see "Status") and the inbox. It rings
 when all of these hold: there are lines past `announced_through` (pending lines included), the
@@ -1526,9 +1581,10 @@ kept here, with the answer, so the list's numbering stays stable.
     at is `lock_table`.** On Linux, `lsof -b` with a named file did not report a lock that was
     held, and found it without `-b` (measured by #158's reviewer). *Measured on a GitHub macOS
     runner (Test 21):* `-b` fails outright on a named file, and without it the lock field is
-    blank for `agy`'s `flock`, so every launch on a Mac reads `off` with
-    `lock_table: unavailable`. That is fail-safe, but the wake never works there until the lock
-    reader is replaced. `ports` (`lsof -b ... -p`) found `agy`'s two loopback listeners. Not covered
+    blank for `agy`'s `flock`. The reader is now `F_GETLK` plus `lsof`'s openers (#171):
+    `F_GETLK` saw `agy`'s lock as a write lock with pid -1 (Test 22). `ports`
+    (`lsof -b ... -p`), `liveness`, `hook_start` and `stat` passed the doctor there. The new
+    `lock_table` reader still needs a `macos-agy` run before the release (#171). Not covered
     by the doctor: whether another user can read `agy`'s environment through `ps`.
 16. Any `agy` version but 1.5.28.
 

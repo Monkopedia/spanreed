@@ -527,3 +527,45 @@ def test_send_message_to_an_unsynced_peer_names_the_sync_fault(mcp_env: None) ->
     text = str(excinfo.value)
     assert "has NEVER RECEIVED A REGISTRY SNAPSHOT from 'macbook'" in text
     assert "Call list_agents to find the recipient's agent_id" not in text
+
+
+class TestAgyReadMarker:
+    """G19 (#171): in an agy session, recv_messages records how far that session's own
+    agent has read, which the hooks compare with what they announced."""
+
+    def _agy(self, state_root: Path, monkeypatch: pytest.MonkeyPatch, agent: str) -> int:
+        from tests.unit.test_agy_record import make_record
+
+        pid = os.getppid()  # the session must be this process's parent
+        store = StateStore(state_root)
+        with store.agy.lock(pid, timeout=1):
+            store.agy.write(make_record(pid, agent_id=agent))
+        monkeypatch.setenv("SPANREED_AGY_SESSION", str(pid))
+        return pid
+
+    def test_own_read_is_recorded(
+        self, ab: None, state_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pid = self._agy(state_root, monkeypatch, "B")
+        send_message(from_agent="A", to_agent="B", body="one")
+        m2 = send_message(from_agent="A", to_agent="B", body="two")
+        recv_messages(agent_id="B")
+        assert StateStore(state_root).agy.read_read_marker(pid) == m2["msg_id"]
+        recv_messages(agent_id="B", since_msg_id=str(m2["msg_id"]))  # nothing new
+        assert StateStore(state_root).agy.read_read_marker(pid) == m2["msg_id"]
+
+    def test_reading_another_agents_inbox_is_not_recorded(
+        self, ab: None, state_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pid = self._agy(state_root, monkeypatch, "B")
+        send_message(from_agent="B", to_agent="A", body="hi")
+        recv_messages(agent_id="A")
+        assert StateStore(state_root).agy.read_read_marker(pid) is None
+
+    def test_outside_an_agy_session_nothing_is_recorded(
+        self, ab: None, state_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("SPANREED_AGY_SESSION", raising=False)
+        send_message(from_agent="A", to_agent="B", body="one")
+        recv_messages(agent_id="B")
+        assert list((state_root / "agy").glob("*.read")) == []

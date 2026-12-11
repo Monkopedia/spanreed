@@ -1172,3 +1172,26 @@ the skip fixed.
   committed.
 - **The model passed over the notice again** (G19): it said "done" without calling
   `recv_messages`, with the policy pointer in the notice. The test timed out on the reply.
+
+## Test 22: `fcntl(F_GETLK)` on agy's presence lock on macOS (2026-12-11)
+
+The second `macos-agy` run (run 48698835077, at 4f70a93), `agy` 1.5.28, `lsof` 4.91. Every point
+is **measured**.
+
+- **`F_GETLK` sees `agy`'s `flock`.** Opened `O_RDWR` and asked with a write-lock request,
+  Darwin's `fcntl(F_GETLK)` on the open conversation's presence lock returned `l_type` 3
+  (`F_WRLCK`) with `l_pid` -1, while `agy` held it. An `flock` has no owning pid, so this says
+  that the file is locked, not by whom. It takes no lock.
+- **`lsof -F pfln` again listed `agy` as the only opener** of that file, with a blank lock
+  field, as in Test 21.
+- **The doctor's other macOS forms passed:** `liveness` (start time and a zombie, through the
+  `sysctl` read, after #170's fix), `hook_start`, `stat` (`stat -f %z %i`), and `ports` (two
+  loopback listeners, one answering Heartbeat), with every probe check. Only `lock_table`
+  failed, on the old `lsof` lock-field reader.
+- **G3 on macOS, with wake `off`:** the mid-turn notice was announced at invocation 1 and
+  committed, and a second notice (invocation 5) was committed in the same turn. The idle case
+  could not pass: with the lock table unavailable, nothing rings.
+
+Owner decision (#171): the lock is `agy`'s when `F_GETLK` says it is held and `agy` is the
+file's one opener; another opener fails safe to `blind`. Not yet measured: that reader end to
+end, which the next `macos-agy` run checks.

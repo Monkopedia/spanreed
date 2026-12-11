@@ -565,7 +565,11 @@ acceptance test). Each entry keeps its reasoning and alternatives as the record 
   leave it unbounded and stated, as the design had before review 6289431882. The 10 minutes is
   a guess, not a measurement.
 
-- **G19. A notice the model passes over.** *Open* (raised in the review of #167). A notice is
+- **G19. A notice the model passes over.** *Decided by the owner ([#171](https://github.com/Monkopedia/spanreed/issues/171)): re-announce once*, at the
+  first model call of the next turn, if the agent's read marker is still behind the mail it was
+  told about; never ring for it (architecture.md, "Re-announcing unread mail"). It also
+  happened on macOS with the policy pointer in place (findings.md, Test 21). Raised in the
+  review of #167. A notice is
   committed once a model call that carried it has run, and then nothing announces that mail
   again. If the model sees the notice and carries on without calling `recv_messages`, the mail
   sits unread until newer mail brings a fresh notice, and the sender is never told. It happened
@@ -573,20 +577,25 @@ acceptance test). Each entry keeps its reasoning and alternatives as the record 
   ([findings.md, Test 20](findings.md#test-20-the-agy-hooks-on-ubuntu-and-a-notice-the-model-let-pass-2026-12-10)).
   First mitigation, made at the owner's direction: every notice and doorbell now ends with the
   same "read the policy at `<state_root>/disposition-policy.md`, then act on it" pointer as a
-  Claude Monitor event. The options for the rest are open:
+  Claude Monitor event. The options were:
   - **Accept it.** A notice is a delivery, like a Monitor event a Claude session ignores; what
     the model does with it is the model's business. Simplest, and consistent with Claude.
-  - **Re-announce at the next turn.** Track whether `recv_messages` read past the announced
+  - **Re-announce at the next turn.** *(Chosen, once only.)* Track whether `recv_messages` read past the announced
     marker; if not, the first PreInvocation of the next turn announces it again. Costs a
     read-tracking signal the MCP server would have to write.
   - **Re-announce and ring.** As above, and the waker rings an idle conversation that still
     holds unread announced mail, so it does not wait for the person's next prompt. Costs rings
     that may repeat into a model that keeps ignoring them, so it needs a bound.
 
-- **G20. A lock reader for macOS.** *Open* (first macOS run, [findings.md, Test 21](findings.md#test-21-the-first-agy-run-on-a-macos-runner-2026-12-11)).
+- **G20. A lock reader for macOS.** *Decided by the owner ([#171](https://github.com/Monkopedia/spanreed/issues/171)): `F_GETLK` plus `lsof`'s openers*.
+  The lock is `agy`'s when `F_GETLK` says it is held and `agy` is the one process with the file
+  open; another opener as well fails safe to `blind` (architecture.md, "Linux and macOS";
+  measured in [findings.md, Test 22](findings.md#test-22-fcntlfgetlk-on-agys-presence-lock-on-macos-2026-12-11)).
+  A `macos-agy` run confirms it before the release. Raised by the first macOS run
+  ([findings.md, Test 21](findings.md#test-21-the-first-agy-run-on-a-macos-runner-2026-12-11)).
   Darwin's `lsof` does not report `flock` locks, so the designed `lock_table` reader cannot
-  answer. Every Mac launch is wake `off`, with the hooks' conversation-id fallback, so mail
-  waits for the person's next prompt and is never rung. Options:
+  answer. Every Mac launch was wake `off`, with the hooks' conversation-id fallback, so mail
+  waited for the person's next prompt and was never rung. Options:
   - **Accept it.** macOS sessions get hook delivery only, as designed for an unreadable lock
     table; the doctor's `lock_table` fails there by name.
   - **`fcntl(F_GETLK)` plus `lsof` openers.** Without taking a lock, `F_GETLK` asks whether a
@@ -594,7 +603,7 @@ acceptance test). Each entry keeps its reasoning and alternatives as the record 
     says "held" but not by whom; `lsof -F pfn` names the processes that have the file open.
     Held, with `agy` as the only opener, would read as held by `agy`. Another process with the
     file open would make it ambiguous, which reads as unreadable. The next macOS run measures
-    the `F_GETLK` half (`agy-platform.txt`).
+    the `F_GETLK` half (`agy-platform.txt`). *(Chosen.)*
   - **Ask `agy`.** Some undocumented `agy` API might report its open conversation directly;
     none is known.
 

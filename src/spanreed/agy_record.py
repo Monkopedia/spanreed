@@ -72,6 +72,12 @@ class AgyRecord(BaseModel):
     conversation_seen_at: datetime | None = None
     conversation_seen_by: str | None = None
     announced_through: str | None = None
+    reannounce_checked: str | None = None
+    """The ``announced_through`` value whose unread check is done: re-announced once,
+    or found read, at the first call of a turn (G19). It is also the floor below which
+    no reminder lists anything. The launcher sets it to the launch point (``""`` for
+    an empty inbox); after that only the hooks write it. ``None`` is a record from
+    before this field."""
     notice_pending: NoticePending | None = None
     inbox_size_seen: InboxSeen | None = None
     rings_undelivered: int = 0
@@ -98,6 +104,9 @@ class AgyDir:
 
     def log_path(self, pid: int) -> Path:
         return self.path / f"{pid}.log"
+
+    def read_marker_path(self, pid: int) -> Path:
+        return self.path / f"{pid}.read"
 
     def ensure(self) -> None:
         private_dir(self.path, parents=True)
@@ -179,12 +188,28 @@ class AgyDir:
         write_private_text(tmp, f"{seen.offset} {seen.inode} {inbox}\n")
         tmp.replace(self.fast_path(pid))
 
+    def write_read_marker(self, pid: int, msg_id: str) -> None:
+        """The ``msg_id`` of the last message ``recv_messages`` returned to this session's
+        own agent. Written only by the session's MCP server, atomically; the hooks
+        only read it (G19)."""
+        self.ensure()
+        tmp = self.path / f"{pid}.read.{os.getpid()}.tmp"
+        write_private_text(tmp, msg_id + "\n")
+        tmp.replace(self.read_marker_path(pid))
+
+    def read_read_marker(self, pid: int) -> str | None:
+        try:
+            return self.read_marker_path(pid).read_text().strip() or None
+        except OSError:
+            return None
+
     def delete_session(self, pid: int) -> None:
-        """Delete the record, the token, the lock and ``.fast``. The log is kept."""
+        """Delete the record, the token, the lock, ``.fast`` and ``.read``. The log is kept."""
         for path in (
             self.record_path(pid),
             self.token_path(pid),
             self.fast_path(pid),
+            self.read_marker_path(pid),
             self.lock_path(pid),
         ):
             path.unlink(missing_ok=True)

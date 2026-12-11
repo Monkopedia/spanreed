@@ -85,7 +85,7 @@ def _kinfo(pid: int, sec: int, usec: int, p_stat: int) -> bytes:
 
 
 class TestDarwinForm:
-    """``kinfo_proc`` from ``sysctl kern.proc.pid.<pid>`` (designed, not measured)."""
+    """``kinfo_proc`` from ``sysctl kern.proc.pid.<pid>`` (measured on a macOS runner, findings.md Tests 21-22)."""
 
     def test_start_time_is_microseconds_since_the_epoch(self) -> None:
         start = agy_platform.start_time(
@@ -188,33 +188,74 @@ def test_a_missing_lock_file_has_no_holder(tmp_path: Path) -> None:
     assert agy_platform.lock_holders(tmp_path / "none", timeout=1, platform="linux") == set()
 
 
-class TestDarwinLockTable:
-    """``lsof -b -F pfl`` (designed, not measured)."""
+def darwin_getlk(kind: int) -> agy_platform.FcntlFn:
+    """A Darwin ``fcntl(F_GETLK)`` answering ``kind``: 3 (F_WRLCK) for a held lock,
+    2 (F_UNLCK) for none. Measured for agy's presence lock: 3 with pid -1 (Test 22)."""
 
-    def _holders(self, tmp_path: Path, result: tuple[int, str] | None) -> set[int] | None:
+    def fcntl_fn(_fd: int, _cmd: int, req: bytes) -> bytes:
+        start, length, _pid, _kind, whence = struct.unpack("qqihh", req)
+        return struct.pack("qqihh", start, length, -1, kind, whence)
+
+    return fcntl_fn
+
+
+HELD, FREE = darwin_getlk(3), darwin_getlk(2)
+
+
+def broken_getlk(_fd: int, _cmd: int, _req: bytes) -> bytes:
+    raise OSError("EINVAL")
+
+
+class TestDarwinLockTable:
+    """F_GETLK says whether it is locked, ``lsof -F pfn`` who has it open (#171)."""
+
+    def _holders(
+        self,
+        tmp_path: Path,
+        result: tuple[int, str] | None,
+        getlk: agy_platform.FcntlFn = HELD,
+    ) -> set[int] | None:
         target = tmp_path / "c.lock"
         target.write_text("")
         seen: list[list[str]] = []
 
         def run(argv: list[str], timeout: float) -> tuple[int, str] | None:
             seen.append(argv)
-            assert timeout == 1.5
+            assert argv[:4] == ["lsof", "-F", "pfn", "--"] and timeout == 1.5
             return result
 
-        out = agy_platform.lock_holders(target, timeout=1.5, platform="darwin", run=run)
-        assert seen[0][:3] == ["lsof", "-F", "pfl"]
-        return out
+        return agy_platform.lock_holders(
+            target, timeout=1.5, platform="darwin", run=run, fcntl_fn=getlk
+        )
 
-    def test_a_lock_field_is_a_holder(self, tmp_path: Path) -> None:
-        out = "p4242\nf5\nlW\np5151\nf3\nl \n"
-        assert self._holders(tmp_path, (0, out)) == {4242}
+    def test_locked_with_one_opener_is_that_openers(self, tmp_path: Path) -> None:
+        # The measured shape: agy (2151) the only opener, its lock field blank (Test 21).
+        out = f"p2151\nf92\nn{tmp_path / 'c.lock'}\n"
+        assert self._holders(tmp_path, (0, out)) == {2151}
 
-    def test_not_open_by_anyone_is_an_answer(self, tmp_path: Path) -> None:
-        assert self._holders(tmp_path, (1, "")) == set()
+    def test_unlocked_needs_no_lsof(self, tmp_path: Path) -> None:
+        assert self._holders(tmp_path, None, getlk=FREE) == set()
+
+    def test_locked_with_two_openers_cannot_answer(self, tmp_path: Path) -> None:
+        target = tmp_path / "c.lock"
+        out = f"p2151\nf92\nn{target}\np77\nf3\nn{target}\n"
+        assert self._holders(tmp_path, (0, out)) is None
+
+    def test_locked_with_no_opener_cannot_answer(self, tmp_path: Path) -> None:
+        assert self._holders(tmp_path, (1, "")) is None
+
+    def test_getlk_failing_cannot_answer(self, tmp_path: Path) -> None:
+        assert self._holders(tmp_path, (0, ""), getlk=broken_getlk) is None
 
     def test_timeout_or_error_cannot_answer(self, tmp_path: Path) -> None:
         assert self._holders(tmp_path, None) is None
         assert self._holders(tmp_path, (2, "")) is None
+
+    def test_a_missing_file_is_not_held(self, tmp_path: Path) -> None:
+        got = agy_platform.lock_holders(
+            tmp_path / "gone.lock", timeout=1, platform="darwin", fcntl_fn=HELD
+        )
+        assert got == set()
 
 
 def test_run_bounded_kills_on_timeout() -> None:
@@ -251,7 +292,7 @@ def test_listen_ports_of_a_dead_pid_cannot_answer() -> None:
 
 
 class TestDarwinPorts:
-    """``lsof -b -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn`` (designed, not measured)."""
+    """``lsof -b -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn`` (measured on a macOS runner, findings.md Tests 21-22)."""
 
     def _ports(self, result: tuple[int, str] | None) -> list[int] | None:
         def run(argv: list[str], timeout: float) -> tuple[int, str] | None:
@@ -302,35 +343,49 @@ def test_linux_presence_locks_held_by_a_pid(presence: Path) -> None:
 
 
 class TestDarwinPresenceLocks:
-    """``lsof -b -F pfln -- <every presence lock>`` (designed, not measured)."""
+    """F_GETLK on each lock file, then one ``lsof -F pfn`` over the locked ones (#171)."""
 
     def _held(
-        self, presence: Path, result: tuple[int, str] | None, pid: int = 42
+        self,
+        presence: Path,
+        result: tuple[int, str] | None,
+        pid: int = 42,
+        locked: tuple[str, ...] = ("a", "b"),
     ) -> set[str] | None:
         for name in ("a", "b"):
             (presence / f"{name}.lock").write_text("")
 
+        inodes = {(presence / f"{n}.lock").stat().st_ino: n for n in ("a", "b")}
+
+        def getlk(fd: int, cmd: int, req: bytes) -> bytes:
+            name = inodes[os.fstat(fd).st_ino]
+            return (HELD if name in locked else FREE)(fd, cmd, req)
+
         def run(argv: list[str], timeout: float) -> tuple[int, str] | None:
-            assert argv[:4] == ["lsof", "-F", "pfln", "--"]
-            assert sorted(Path(p).name for p in argv[4:]) == ["a.lock", "b.lock"]
+            assert argv[:4] == ["lsof", "-F", "pfn", "--"]
+            assert sorted(Path(p).stem for p in argv[4:]) == sorted(locked)
             return result
 
-        return agy_platform.presence_locks_held(pid, timeout=3, platform="darwin", run=run)
-
-    def test_only_locked_files_of_that_pid(self, presence: Path) -> None:
-        out = (
-            f"p42\nf5\nlW\nn{presence}/a.lock\nf6\nl \nn{presence}/b.lock\n"
-            f"p77\nf3\nlW\nn{presence}/b.lock\n"
+        return agy_platform.presence_locks_held(
+            pid, timeout=3, platform="darwin", run=run, fcntl_fn=getlk
         )
+
+    def test_a_locked_file_that_pid_alone_has_open_is_its(self, presence: Path) -> None:
+        out = f"p42\nf5\nn{presence}/a.lock\np77\nf3\nn{presence}/b.lock\n"
         assert self._held(presence, (0, out)) == {"a"}
 
-    def test_open_by_nobody_is_an_empty_answer(self, presence: Path) -> None:
-        assert self._held(presence, (1, "")) == set()
+    def test_an_unlocked_file_is_not_held_even_if_open(self, presence: Path) -> None:
+        out = f"p42\nf5\nn{presence}/a.lock\n"
+        assert self._held(presence, (0, out), locked=("a",)) == {"a"}
+
+    def test_another_opener_of_its_locked_file_is_blind(self, presence: Path) -> None:
+        out = f"p42\nf5\nn{presence}/a.lock\np77\nf3\nn{presence}/a.lock\n"
+        assert self._held(presence, (0, out)) is None
 
     def test_rc_1_with_output_is_an_answer(self, presence: Path) -> None:
-        # Review 6290753146, measured with lsof 4.99.7: one named file open by nobody
-        # makes lsof exit 1, and it still lists the ones that are open.
-        out = f"p42\nf5\nlW\nn{presence}/a.lock\n"
+        # Review 6290753146: one named file open by nobody makes lsof exit 1, and it
+        # still lists the ones that are open.
+        out = f"p42\nf5\nn{presence}/a.lock\n"
         assert self._held(presence, (1, out)) == {"a"}
 
     def test_output_that_does_not_parse_cannot_answer(self, presence: Path) -> None:
@@ -340,6 +395,9 @@ class TestDarwinPresenceLocks:
     def test_timeout_or_error_cannot_answer(self, presence: Path) -> None:
         assert self._held(presence, None) is None
         assert self._held(presence, (2, "")) is None
+
+    def test_nothing_locked_needs_no_lsof(self, presence: Path) -> None:
+        assert self._held(presence, None, locked=()) == set()
 
     def test_no_lock_files_needs_no_lsof(self, presence: Path) -> None:
         def run(argv: list[str], timeout: float) -> tuple[int, str] | None:
@@ -379,18 +437,3 @@ def test_lock_table_selftest_reports_an_unreadable_table(
 
     monkeypatch.setattr(agy_platform, "lock_holders", unreadable)
     assert agy_platform.lock_table_selftest(tmp_path) == "the lock table could not be read"
-
-
-def test_darwin_lsof_shows_no_flock_lock_measured(tmp_path: Path) -> None:
-    """What macOS's ``lsof -F pfln`` printed for a presence lock that ``agy`` held
-    with ``flock`` (first macOS run, findings.md Test 21): the opener, with a blank
-    lock field. So the lsof reader sees no holder, and the launch self-test fails
-    safe (wake off, the hooks' fallback)."""
-    target = tmp_path / "c.lock"
-    target.write_text("")
-    measured = f"p2151\nf92\nl \nn{target}\n"
-
-    def run(argv: list[str], timeout: float) -> tuple[int, str] | None:
-        return (0, measured)
-
-    assert agy_platform.lock_holders(target, timeout=1.0, platform="darwin", run=run) == set()

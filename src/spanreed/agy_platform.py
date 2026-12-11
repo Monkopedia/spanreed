@@ -1,9 +1,9 @@
 """Platform reads for Antigravity sessions: Linux (``/proc``) and macOS (``sysctl``).
 
 ``docs/architecture.md``, "Linux and macOS", names each check and its two forms.
-The Linux forms are measured. The macOS forms are designed from documented
-behaviour and **not measured**, so each fails safe: a read that cannot answer
-says so (``unknown``), and callers never turn that into a live state or a
+The Linux forms are measured, and so are the macOS forms, on a GitHub macOS
+runner (findings.md, Tests 21 and 22). Each still fails safe: a read that cannot
+answer says so (``unknown``), and callers never turn that into a live state or a
 deletion.
 
 This module imports nothing from :mod:`spanreed.store`.
@@ -286,33 +286,86 @@ def _linux_flock_holders(path: Path, locks_text: str | None = None) -> set[int] 
     return holders
 
 
-def _darwin_lock_holders(path: Path, timeout: float, run: RunFn | None) -> set[int] | None:
-    """Pids with a lock on ``path`` per ``lsof -F pfl``.
+# Darwin's struct flock: {off_t l_start; off_t l_len; pid_t l_pid; short l_type;
+# short l_whence}. Its F_UNLCK is 2 and F_WRLCK 3.
+_DARWIN_FLOCK = "qqihh"
 
-    ``lsof`` exits 1 with no output when nothing has the file open: that is an
-    answer (no holder), not a failure. No ``-b``: with it, macOS's ``lsof`` cannot
-    stat a named file and fails outright (measured, findings.md Test 21); the
-    bounded run's timeout is what keeps a slow ``lsof`` from blocking.
-    """
-    if not path.exists():
-        return set()
-    result = (run or run_bounded)(["lsof", "-F", "pfl", "--", str(path)], timeout)
+FcntlFn = Callable[[int, int, bytes], bytes]
+"""``fcntl.fcntl`` for ``F_GETLK``. Replaced in tests, which run on Linux, whose
+``struct flock`` has another layout."""
+
+
+def _darwin_flock_held(path: Path, fcntl_fn: FcntlFn | None = None) -> bool | None:
+    """Whether any process holds a lock on ``path``, by ``fcntl(F_GETLK)``, which asks
+    whether a write lock would conflict without taking one. ``None`` if it cannot
+    answer. On Darwin it sees an ``flock`` lock as a write lock with pid -1, so it
+    says *that* the file is locked, never by whom (measured, findings.md Test 22).
+    The file is closed before this returns, so a later ``lsof`` does not list this
+    process among its openers."""
+    import fcntl
+
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    try:
+        req = struct.pack(_DARWIN_FLOCK, 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        res = (fcntl_fn or fcntl.fcntl)(fd, fcntl.F_GETLK, req)
+        kind = struct.unpack(_DARWIN_FLOCK, res)[3]
+    except (OSError, struct.error):
+        return None
+    finally:
+        os.close(fd)
+    return kind != fcntl.F_UNLCK
+
+
+def _darwin_openers(
+    paths: list[Path], timeout: float, run: RunFn | None
+) -> dict[str, set[int]] | None:
+    """Per named file, the pids that have it open, from one ``lsof -F pfn -- <paths>``.
+    Keyed by the path as given and as resolved, since ``lsof`` may print either.
+    No ``-b``: with it, macOS's ``lsof`` cannot stat a named file (Test 21). ``lsof``
+    exits 1 when any named file is open by nobody and still lists the open ones."""
+    result = (run or run_bounded)(["lsof", "-F", "pfn", "--", *map(str, paths)], timeout)
     if result is None:
         return None
     rc, out = result
-    if rc not in (0, 1) or (rc == 1 and out.strip()):
+    if rc not in (0, 1):
         return None
-    holders: set[int] = set()
+    names = {str(p): str(p) for p in paths}
+    names.update({os.path.realpath(p): str(p) for p in paths})
+    openers: dict[str, set[int]] = {str(p): set() for p in paths}
     pid: int | None = None
     for line in out.splitlines():
-        if line.startswith("p"):
-            try:
-                pid = int(line[1:])
-            except ValueError:
+        if not line or line[0] not in "pfn":
+            return None  # output that does not parse cannot answer
+        if line[0] == "p":
+            if not line[1:].isdecimal():
                 return None
-        elif line.startswith("l") and pid is not None and line[1:].strip() not in ("",):
-            holders.add(pid)
-    return holders
+            pid = int(line[1:])
+        elif line[0] == "n" and pid is not None and line[1:] in names:
+            openers[names[line[1:]]].add(pid)
+    return openers
+
+
+def _darwin_lock_holders(
+    path: Path, timeout: float, run: RunFn | None, fcntl_fn: FcntlFn | None = None
+) -> set[int] | None:
+    """The holder of a lock on ``path``: ``F_GETLK`` says it is locked, and ``lsof``
+    names the one process that has it open (owner decision, #171). Locked with any
+    other number of openers cannot say whose lock it is, so it cannot answer."""
+    held = _darwin_flock_held(path, fcntl_fn)
+    if held is None:
+        return None
+    if not held:
+        return set()
+    openers = _darwin_openers([path], timeout, run)
+    if openers is None:
+        return None
+    who = openers[str(path)]
+    return who if len(who) == 1 else None
 
 
 def lock_holders(
@@ -322,13 +375,14 @@ def lock_holders(
     platform: Platform | None = None,
     run: RunFn | None = None,
     locks_text: str | None = None,
+    fcntl_fn: FcntlFn | None = None,
 ) -> set[int] | None:
     """The ``lock_table`` check: pids holding a lock on ``path``, or ``None`` if unreadable."""
     platform = platform or current_platform()
     if platform == "linux":
         return _linux_flock_holders(path, locks_text)
     if platform == "darwin":
-        return _darwin_lock_holders(path, timeout, run)
+        return _darwin_lock_holders(path, timeout, run, fcntl_fn)
     return None
 
 
@@ -383,7 +437,7 @@ def _linux_listen_ports(pid: int) -> list[int] | None:
 
 def _darwin_listen_ports(pid: int, timeout: float, run: RunFn | None) -> list[int] | None:
     """``lsof -b -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn``, keeping ``127.0.0.1`` and
-    ``[::1]`` (designed, not measured)."""
+    ``[::1]`` (measured on a macOS runner, findings.md Test 21)."""
     result = (run or run_bounded)(
         ["lsof", "-b", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"], timeout
     )
@@ -424,14 +478,16 @@ def presence_locks_held(
     platform: Platform | None = None,
     run: RunFn | None = None,
     locks_text: str | None = None,
+    fcntl_fn: FcntlFn | None = None,
 ) -> set[str] | None:
     """Every conversation whose presence lock ``pid`` holds, or ``None`` if unreadable.
 
     Linux: one read of ``/proc/locks`` against the inodes in the presence
-    directory. macOS: one ``lsof -F pfln -- <every presence lock>``, the
-    ``lock_table`` form for all the lock files at once, keeping the files whose
-    ``l`` field is set for ``pid`` (designed, not measured). One process per
-    cycle, as the waker's bound allows.
+    directory. macOS: ``F_GETLK`` on each lock file (in-process), then one
+    ``lsof -F pfn`` over the locked ones, the ``lock_table`` rule for all of them
+    at once: a locked file is ``pid``'s when ``pid`` has it open, and cannot
+    answer when another process has it open too (#171). One process per cycle,
+    as the waker's bound allows.
     """
     platform = platform or current_platform()
     directory = presence_dir()
@@ -465,40 +521,30 @@ def presence_locks_held(
         return held
     if platform == "darwin":
         try:
-            files = sorted(str(p) for p in directory.glob("*.lock")) if directory.is_dir() else []
+            files = sorted(directory.glob("*.lock")) if directory.is_dir() else []
         except OSError:
             return None
-        if not files:
+        locked: list[Path] = []
+        for path in files:
+            is_locked = _darwin_flock_held(path, fcntl_fn)
+            if is_locked is None:
+                return None
+            if is_locked:
+                locked.append(path)
+        if not locked:
             return set()
-        # No -b, as in _darwin_lock_holders.
-        result = (run or run_bounded)(["lsof", "-F", "pfln", "--", *files], timeout)
-        if result is None:
+        openers = _darwin_openers(locked, timeout, run)
+        if openers is None:
             return None
-        rc, out = result
-        # lsof exits 1 when any named file is open by nobody, and still lists the
-        # ones that are open: stale lock files of ended conversations stay on disk,
-        # so rc 1 with output is an answer (review 6290753146).
-        if rc not in (0, 1):
-            return None
-        held: set[str] = set()
-        current = -1
-        lock = ""
-        for line in out.splitlines():
-            if not line or line[0] not in "pfln":
-                return None  # output that does not parse cannot answer
-            if line.startswith("p"):
-                if not line[1:].isdecimal():
-                    return None
-                current = int(line[1:])
-            elif line.startswith("f"):
-                lock = ""
-            elif line.startswith("l"):
-                lock = line[1:].strip()
-            elif line.startswith("n") and lock and current == pid:
-                path = Path(line[1:])
-                if path.suffix == ".lock":
-                    held.add(path.stem)
-        return held
+        mine: set[str] = set()
+        for path in locked:
+            who = openers[str(path)]
+            if pid not in who:
+                continue  # another process's lock
+            if len(who) > 1:
+                return None  # whose lock it is cannot be told: blind (#171)
+            mine.add(path.stem)
+        return mine
     return None
 
 
