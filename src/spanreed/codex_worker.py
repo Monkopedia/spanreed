@@ -71,6 +71,8 @@ from spanreed.codex_approvals import (
     EXEC_COMMAND_APPROVAL_V2,
     MODES,
     PERMISSIONS_APPROVAL_V2,
+    PERMISSIONS_DECLINE,
+    SANDBOX_ESCAPE,
     Decision,
     approval_policy,
     decide,
@@ -102,10 +104,10 @@ APPROVAL_METHODS = frozenset(
         EXEC_COMMAND_APPROVAL_V2,
         APPLY_PATCH_APPROVAL,
         APPLY_PATCH_APPROVAL_V2,
-        PERMISSIONS_APPROVAL_V2,
     }
 )
-"""Server requests answered with a ``decision``. Both API generations, because
+"""Server requests answered with a ``decision``. ``item/permissions/requestApproval``
+is not one: it is answered with :data:`PERMISSIONS_DECLINE`. Both API generations, because
 ``ServerRequest.json`` still lists both spellings and which one arrives depends
 on the server's negotiated api_version."""
 
@@ -213,12 +215,11 @@ per round produced the next one:
   so ``rm -rf /elsewhere`` launched from ``--cwd`` is approved. Saying the
   worker "declines approvals for paths outside it" was false in the DEFAULT
   mode, which is the one nobody was looking at.
-- What an approved request may then do is Codex's ``sandboxPolicy``'s business.
-  ``ClientRequest.json``, vendored here, describes the approval channel as
-  covering "sandbox escapes" and carries an ``applyNetworkPolicyAmendment``
-  decision, so an approval plausibly *can* lift a sandbox restriction. Nobody
-  has run this against a real app-server, so these templates say what is sent
-  and stop there.
+- An approved request is not confined by ``sandboxPolicy``. This was once only
+  plausible from the schema; on codex-cli 0.176.0 an approved escalation and an
+  approved file change both wrote outside ``writableRoots`` (findings.md,
+  Test 18). The owner kept auto-approval and asked for it to be said plainly
+  (2026-12-10, #159), so the ``auto`` template carries ``SANDBOX_ESCAPE``.
 
 The history is worth keeping because the same defect returned four times, each
 in a branch the previous round had not read. It started as one unconditional
@@ -231,18 +232,27 @@ round fixed the branch under discussion and shipped the next one. The rule that
 came out of it is the one above: say what is sent, and let the guards in
 ``tests/unit/test_codex_worker.py`` decide whether a new sentence is allowed."""
 
-_BOUNDARY_AUTO = """\
+_BOUNDARY_AUTO = (
+    """\
 You work in {cwd}. The worker asks Codex for a workspaceWrite sandbox scoped to that
-directory, so writes outside it are expected to be refused by the sandbox.
+directory (/tmp and $TMPDIR stay writable too), so an ordinary write elsewhere is expected
+to be refused by the sandbox.
 
-Do NOT rely on the worker to stop you. It judges a command by the directory the command
-runs in, never by what the command does, so `rm -rf /somewhere/else` run from {cwd} is
-approved. Stay inside {cwd} by your own judgement; the approval you get is not a statement
-that what you asked for is safe."""
+That sandbox does NOT hold once something is approved, and this worker approves. If you
+request escalated permissions for a command, or make a file change, the worker approves it,
+and an approved command or file change runs OUTSIDE the sandbox. So """
+    + SANDBOX_ESCAPE
+    + """: a
+sender only has to ask you to escalate. The worker judges a command by the directory it
+runs in, never by what it does, so `rm -rf /somewhere/else` run from {cwd} is approved.
+Stay inside {cwd} by your own judgement; the approval you get is not a statement that what
+you asked for is safe."""
+)
 
 _BOUNDARY_ASK = """\
 You work in {cwd}. The worker asks Codex for a workspaceWrite sandbox scoped to that
-directory, so writes outside it are expected to be refused by the sandbox.
+directory (/tmp and $TMPDIR stay writable too), so an ordinary write elsewhere is expected
+to be refused by the sandbox. A request the operator approves runs outside it.
 
 Approvals in this mode are put to a HUMAN at the worker's own terminal, one at a time, and
 the worker waits for an answer with no timeout. An approval is therefore expensive: it
@@ -930,6 +940,13 @@ class CodexWorker:
         """
         if method == AUTH_TOKENS_REFRESH:
             return self.refresh_auth_tokens(params)
+        if method == PERMISSIONS_APPROVAL_V2:
+            # Not put to the operator even in --mode ask: the answer is an empty
+            # grant whatever they said (owner decision, 2026-12-10), so a y/n
+            # prompt would log an "APPROVED" that granted nothing.
+            decision = decide(self.config.cwd, method, params)
+            self.log.write(decision.log_line())
+            return dict(PERMISSIONS_DECLINE)
         if method in APPROVAL_METHODS:
             decision = decide(self.config.cwd, method, params)
             if self.config.mode == "ask":

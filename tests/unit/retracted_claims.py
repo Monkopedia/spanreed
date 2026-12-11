@@ -32,6 +32,11 @@ RETRACTED_IN_PROSE = (
 
 
 FORBIDDEN_IN_EMITTED_STRINGS = (
+    # Measured false on codex-cli 0.176.0 (findings.md, Test 18): an approved
+    # escalation and an approved file change both ran outside the sandbox.
+    "effects are bounded by Codex's sandboxPolicy",
+    "approval does not lift the sandbox",
+    "makes auto-approve safe",
     "declined outside it",
     "granted inside it",
     # Both articles: "the" was blacklisted, "this" shipped in cli.py.

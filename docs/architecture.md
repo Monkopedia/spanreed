@@ -251,6 +251,35 @@ up would have to be kept true to software we do not control.
 | `auto` (default) | same | `on-request`, worker answers | the worker, every decision logged |
 | `full` | `danger-full-access` / `dangerFullAccess` | `never` | nobody; warns at startup and every turn |
 
+**An `auto` worker can leave its sandbox at any sender's request.** An approved
+request runs *outside* the sandbox. On codex-cli 0.176.0, an approved escalated
+command and an approved file change both wrote outside `writableRoots`
+(findings.md, Test 18). In `auto` the worker approves every command whose `cwd`
+is inside `--cwd`, escalated or not, and every v2 file change, which names no
+path. So any sender that can get the model to ask for escalation gets an
+unconfined command. The owner's chosen option (2026-12-10, quoted in
+[#162](https://github.com/Monkopedia/spanreed/pull/162#issuecomment-7605753138)): "Keep, document it: Keep approving; fix the log line and docs to
+say an auto worker can leave its sandbox on any sender's request." The same
+sentence is in the approval log line, the `auto` preamble the model reads, the
+`--mode` help and the doctor's step 4. In `ask` the same requests go to the
+operator, and one they approve runs outside the sandbox in the same way.
+
+**`/tmp` and `$TMPDIR` are writable in both confined modes.** spanreed sends
+neither `excludeSlashTmp` nor `excludeTmpdirEnvVar`, and `thread/start`'s result
+echoes both as `false`, so the writable set is `--cwd`, `/tmp` and `$TMPDIR`,
+not `--cwd` alone. The owner's chosen option (2026-12-10, quoted in
+[#162](https://github.com/Monkopedia/spanreed/pull/162#issuecomment-7605753138)): "Leave /tmp writable (many tools need a temp dir) and say so in the
+docs." The confined preambles say so too. That the paths are writable is
+inferred from the server's echo and was not tested with a write.
+
+**`item/permissions/requestApproval` gets an empty grant, `{"permissions": {}}`,
+in every mode**. The owner's chosen option (2026-12-10, quoted in [#162](https://github.com/Monkopedia/spanreed/pull/162#issuecomment-7605753138)):
+"Answer permissions requests with an explicit empty grant `{"permissions": {}}`."
+The 0.176.0 response schema has no `decision` field. On `ask` he added
+([#162](https://github.com/Monkopedia/spanreed/pull/162#issuecomment-7605646031)): "In `ask` mode, don't prompt the operator on
+`item/permissions/requestApproval`. Decline it with the empty grant and log the
+decline."
+
 **Both levels are sent.** `thread/start` takes `sandbox` (a `SandboxMode` enum)
 and `turn/start` takes `sandboxPolicy` (an object with `writableRoots`). Sending
 only the turn-level one confines nothing — measured on 2026-09-17, recorded in
@@ -369,8 +398,9 @@ has teeth, because the other end of a message is now a shell rather than a model
 **What `--cwd` bounds is narrower than the sentence that used to sit here.** It is the value passed
 to `writableRoots`, so it is what Codex is *asked* to confine writes to; and it is the scope of the
 checks this worker performs on the approvals it is asked to answer. It is not a bound on what a
-shell command does once running, and — as of 2026-09-17 — it is not known to be a bound Codex
-enforces at all. See "What spanreed does NOT claim" above.
+shell command does once running. Codex enforces it for *unapproved* writes (measured 2026-12-10).
+It does not enforce it for approved ones, and `/tmp` and `$TMPDIR` are writable besides. See
+"Modes" and "What spanreed does NOT claim" above.
 
 Two rules follow, and they are not negotiable in the way the table above is:
 

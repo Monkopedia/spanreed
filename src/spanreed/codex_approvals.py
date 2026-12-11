@@ -9,8 +9,13 @@ failure four other clients shipped (see
 produce a :class:`Decision`, including ones this module does not recognise.
 
 The policy the owner decided (``docs/architecture.md``, "Codex workers"): in
-``--mode auto`` — the default — **auto-approve within ``--cwd``, decline outside
-it**, and *any* registered agent may wake a worker. In ``--mode ask`` the
+``--mode auto`` — the default — **approve a command whose cwd is inside
+``--cwd``, and every v2 file change**, and *any* registered agent may wake a
+worker. **An approved request can run outside Codex's sandbox**: on codex-cli
+0.176.0 an approved escalated command and an approved file change both wrote
+outside ``writableRoots`` (findings.md, Test 18). So an ``--mode auto`` worker
+can leave its sandbox at any sender's request. The owner decided on 2026-12-10
+(#159) to keep that behaviour and say so, rather than decline escalations. In ``--mode ask`` the
 operator answers instead, at the worker's terminal; this module still renders
 the request and supplies the worker's own view of it, but the verdict is not its
 own. ``--mode full`` asks nobody anything, so nothing here runs at all.
@@ -27,11 +32,11 @@ right, and also what keeps it from being a boundary on its own.
 checkable; the command's *effects* are not. ``sh -c 'cd / && rm -rf ~'`` has a
 perfectly compliant cwd, and nothing in this module would stop it. Approving an
 exec here is **best-effort defence-in-depth, not a boundary** — it filters the
-obviously-out-of-scope case and makes every command legible in the log. The real
-containment for commands is Codex's own ``sandboxPolicy``, which the worker sets
-separately at turn level, and which one depends on ``--mode`` -- this module
-is mode-blind and must not name it; see
-:func:`sandbox_policy` and read its caveat before trusting its shape.
+obviously-out-of-scope case and makes every command legible in the log. What
+confines an *unapproved* command is Codex's own ``sandboxPolicy``, which the
+worker sets separately at turn level, and which one depends on ``--mode`` --
+this module is mode-blind and must not name it; see :func:`sandbox_policy`. An
+approval from this module is exactly what lets a command out of that sandbox.
 
 Two properties hold throughout:
 
@@ -116,20 +121,17 @@ _V1_APPROVE, _V1_DENY = "approved", "abort"
 _V2_APPROVE, _V2_DENY = "accept", "decline"
 
 _V1_METHODS = frozenset({EXEC_COMMAND_APPROVAL, APPLY_PATCH_APPROVAL})
-_V2_METHODS = frozenset(
-    {EXEC_COMMAND_APPROVAL_V2, APPLY_PATCH_APPROVAL_V2, PERMISSIONS_APPROVAL_V2}
-)
-# PERMISSIONS_APPROVAL_V2 is here BY ANALOGY and that is worth stating, because
-# it is the same move this module criticises elsewhere. The vendored
-# ServerRequest.json defines requests, not responses: it carries
-# CommandExecutionApprovalDecision and FileChangeApprovalDecision, and NO
-# response enum for item/permissions/requestApproval. So its decision value is
-# inferred from its siblings rather than read.
-#
-# The exposure is bounded: decide() always declines a permissions request, so
-# the worst case is a possibly-invalid enum on a request that was going to be
-# refused anyway. It fails closed. Confirm against a real server when one is to
-# hand -- `spanreed codex --doctor` is where that would show up.
+_V2_METHODS = frozenset({EXEC_COMMAND_APPROVAL_V2, APPLY_PATCH_APPROVAL_V2})
+# PERMISSIONS_APPROVAL_V2 is NOT here, and has no decision enum. It used to be
+# here by analogy with its siblings and was answered {"decision": "decline"}.
+# codex-cli 0.176.0's PermissionsRequestApprovalResponse has no `decision` field
+# at all: it is {"permissions": GrantedPermissionProfile, "scope"?,
+# "strictAutoReview"?} (findings.md, Test 18). See PERMISSIONS_DECLINE.
+
+PERMISSIONS_DECLINE: dict[str, object] = {"permissions": {}}
+"""The whole answer to ``item/permissions/requestApproval``: an explicit empty
+grant, which widens nothing. Owner decision, 2026-12-10 (#159). It is the answer
+in every mode, because a y/n cannot say *which* permissions to grant."""
 
 
 def wire_decision(method: str, approved: bool) -> str:
@@ -219,6 +221,13 @@ def _has_unresolved_symlink(resolved: Path) -> bool:
         current = parent
 
 
+SANDBOX_ESCAPE = "an --mode auto worker can leave its sandbox at any sender's request"
+"""The sentence that carries out the owner's choice (2026-12-10, #162): "fix the
+log line and docs to say an auto worker can leave its sandbox on any sender's
+request". Shared so the log line, the preamble, the help and the doctor cannot
+drift apart."""
+
+
 def decide(root: Path, method: str, params: object) -> Decision:
     """Decide one server request. Approve only what is provably inside ``root``.
 
@@ -251,7 +260,7 @@ def decide(root: Path, method: str, params: object) -> Decision:
             approved=False,
             method=method,
             subject=_render_permissions(params),
-            reason="a permissions request asks a HUMAN to widen what the session may do, and a worker has no human; declining is the answer, not a failure to understand the request",
+            reason='a permissions request asks a HUMAN to widen what the session may do, and a worker has no human; it is answered with an empty grant, {"permissions": {}}, which widens nothing',
         )
     return Decision(
         approved=False,
@@ -302,7 +311,11 @@ def _decide_exec(root: Path, params: object, method: str) -> Decision:
         approved=True,
         method=method,
         subject=command,
-        reason=f"cwd {cwd} is inside --cwd {root}; the command's effects are bounded by Codex's sandboxPolicy, not by this check",
+        reason=(
+            f"cwd {cwd} is inside --cwd {root}. This check does not read what the command "
+            f"does, and an approved command can run outside Codex's sandbox (an approved "
+            f"escalation did, on codex-cli 0.176.0), so {SANDBOX_ESCAPE}"
+        ),
         paths=(cwd,),
     )
 
@@ -317,14 +330,15 @@ def _decide_patch(root: Path, params: object, method: str = APPLY_PATCH_APPROVAL
     On **v2** it is not. ``FileChangeRequestApprovalParams`` carries
     ``itemId``/``threadId``/``turnId``/``reason``/``startedAtMs`` and a nullable
     ``grantRoot`` — **no paths at all**. When ``grantRoot`` is absent there is
-    nothing here to check, and the only thing actually confining the write is
-    the ``workspaceWrite`` sandbox with ``writableRoots: [--cwd]`` that the
-    worker sets on every turn.
+    nothing here to check. And the sandbox does not confine it either: an
+    approved file change was applied outside ``writableRoots`` on codex-cli
+    0.176.0 (findings.md, Test 18).
 
-    So v2-without-grantRoot is approved *on the sandbox's authority, not this
-    module's*, and says so in its reason. The alternative — declining — makes a
-    confined-mode worker unable to write anything, which is safe and useless and
-    looks exactly like a deliberate policy rather than a missing field.
+    So v2-without-grantRoot is approved knowing it can write anywhere, and the
+    reason says so. That is the owner's decision (2026-12-10, #159): an
+    ``--mode auto`` worker can leave its sandbox at any sender's request, and
+    says so. Declining instead would leave a confined-mode worker unable to
+    write anything, including inside ``--cwd``.
     """
     fields = _as_mapping(params)
     if fields is None:
@@ -338,10 +352,9 @@ def _decide_patch(root: Path, params: object, method: str = APPLY_PATCH_APPROVAL
                 subject="(v2 file change; params name no path)",
                 reason=(
                     "v2 FileChangeRequestApprovalParams carries no paths and no grantRoot, "
-                    "so containment here is impossible; approved on the authority of "
-                    "whatever sandboxPolicy this worker sent for the turn, which --mode "
-                    f"selects (--cwd is {root}). This function is mode-blind and must not "
-                    "name a sandbox it cannot know was sent"
+                    f"so this check cannot see what the change writes (--cwd is {root}). An "
+                    "approved file change can be applied outside Codex's sandbox (one was, "
+                    f"on codex-cli 0.176.0), so {SANDBOX_ESCAPE}"
                 ),
             )
         return Decision(

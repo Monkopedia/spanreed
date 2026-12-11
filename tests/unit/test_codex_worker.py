@@ -43,7 +43,7 @@ from typing import Any
 import pytest
 
 from spanreed import cli
-from spanreed.codex_approvals import CONFINED_MODES, MODES, SANDBOX_MODES
+from spanreed.codex_approvals import CONFINED_MODES, MODES, SANDBOX_ESCAPE, SANDBOX_MODES
 from spanreed.codex_worker import (
     AGENT_MESSAGE_DELTA,
     ANSWERED_BY,
@@ -551,6 +551,25 @@ class TestAskModePromptsTheOperator:
         assert "DECLINED WITHOUT BEING ASKED" in log
         assert "This is not a timeout and not the operator's answer" in log
         assert "DECLINE execCommandApproval" in log
+
+    def test_a_permissions_request_is_an_empty_grant_and_never_prompted(
+        self, make_worker: MakeWorker, worker_cwd: Path
+    ) -> None:
+        """Owner decision 2026-12-10 (#159): answer with {"permissions": {}}.
+        0.176.0's response schema has no `decision` field. The operator is not
+        asked even in ask mode, because the answer is an empty grant whatever
+        they say, and a prompt would log an APPROVED that granted nothing."""
+        out = CapturingTerminal()
+        _stub, worker = make_worker(mode="ask", prompt_in=FakeTerminal("y"), prompt_out=out)
+        reply = worker.handle_server_request(
+            "item/permissions/requestApproval",
+            {"permissions": {"network": {"enabled": True}}, "cwd": str(worker_cwd)},
+        )
+        assert reply == {"permissions": {}}
+        assert "Approve this?" not in out.getvalue()
+        log = log_of(worker)
+        assert "DECLINE item/permissions/requestApproval" in log
+        assert "TO THE OPERATOR" not in log
 
     def test_every_prompt_and_answer_reaches_the_approval_log(
         self, make_worker: MakeWorker, worker_cwd: Path
@@ -1086,6 +1105,16 @@ class TestBoundaryInstructionMatchesTheMode:
             text = BOUNDARY_BY_MODE[mode].format(cwd="/w")
             assert "workspaceWrite" in text, mode
             assert "/w" in text, mode
+
+    def test_auto_says_it_can_leave_its_sandbox_at_any_senders_request(self) -> None:
+        """Owner decision 2026-12-10 (#159): auto keeps approving, and says so."""
+        text = BOUNDARY_BY_MODE["auto"].format(cwd="/w")
+        assert SANDBOX_ESCAPE in text
+        assert "runs OUTSIDE the sandbox" in text
+
+    def test_confined_modes_say_tmp_stays_writable(self) -> None:
+        for mode in CONFINED_MODES:
+            assert "/tmp and $TMPDIR stay writable" in BOUNDARY_BY_MODE[mode], mode
 
     def test_ask_tells_the_model_an_approval_costs_a_human(self) -> None:
         """The model is the only party that can keep the prompt count sane, and
