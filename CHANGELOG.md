@@ -53,9 +53,9 @@ spanreed agy --name helper            # agent-helper; arguments after -- go to a
   Ubuntu's dash too, which forks a sole command where bash execs it. (#167)
 
 This is experimental, and specifically so: it drives undocumented `agy` internals (its CSRF
-token, its wake call and its status read). It is tested against `agy` 1.5.28; any other version
-gets a warning at launch and a probe that turns the wake off if anything has changed. The live
-suite (below) passes on Linux and macOS GitHub runners.
+token, its wake call and its status read). It is tested against `agy` 1.5.28 and 1.5.29; any
+other version gets a warning at launch and a probe that turns the wake off if anything has
+changed. The live suite (below) passes on Linux and macOS GitHub runners.
 
 ### Sleepers: manage a peer's sleepers over `conjoin`
 
