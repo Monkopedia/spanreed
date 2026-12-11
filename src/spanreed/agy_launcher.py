@@ -25,7 +25,7 @@ from spanreed.agy_record import AgyRecord, last_msg_id
 from spanreed.protocol import AgyRow, validate_agent_id
 from spanreed.store import AgentIdHeld, StateStore
 
-AGY_TESTED_VERSIONS = frozenset({"1.5.28"})
+AGY_TESTED_VERSIONS = frozenset({"1.5.28", "1.5.29"})
 """``agy`` versions this spanreed was tested against (architecture.md, "Version
 policy"). Another version is warned about on every launch, never refused."""
 

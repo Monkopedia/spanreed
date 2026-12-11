@@ -39,7 +39,7 @@ The full comparison, the version details, and a hazard to know before moving a f
 to native messaging (sessions in mixed permission modes stop hearing each other) are
 in [docs/native-messaging.md](docs/native-messaging.md).
 
-> **Status**: alpha. Published on PyPI (`spanreed-bus`) and in daily use. Sleepers, cross-host messaging, Codex workers and Antigravity sessions are newer and marked experimental below; Codex workers have only been exercised end to end against a stub. Not on the official Claude Code marketplace.
+> **Status**: alpha. Published on PyPI (`spanreed-bus`) and in daily use. Sleepers, cross-host messaging, Codex workers and Antigravity sessions are newer and marked experimental below; each is run against the real CLI by a live test suite that gates every release, on Linux and macOS. Not on the official Claude Code marketplace.
 
 Named after the [spanreed](https://stormlightarchive.fandom.com/wiki/Spanreed): a paired magical writing tool from the Stormlight Archive that transmits text across vast distances. One side writes, the other side reads.
 
@@ -144,9 +144,11 @@ Things to know:
   `git push` over ssh from inside one fails.
 
 Mail reaches a sleeper on another host over `conjoin` and wakes it there.
-Managing one remotely, `spanreed sleeper ... --host PEER` (#86), is built but has
-not yet been run between real hosts, and stays off until
-`spanreed sleeper remote-access on` is run on the managed host. Design:
+Managing one remotely, `spanreed sleeper ... --host PEER` (#86, still open), is
+built but has not been run between two real machines. The live tests run it over a
+real `conjoin` and `ssh` between two "hosts" that are two state roots on one
+machine. It stays off until `spanreed sleeper remote-access on` is run on the
+managed host. Design:
 [docs/architecture.md](docs/architecture.md#sleepers-agents-that-sleep-and-wake-on-mail).
 
 ## How it works
@@ -227,11 +229,12 @@ settings, answers the approvals it is asked to answer, and logs every one.
 Whether a selected sandbox actually holds is a property of `codex-cli`; that is
 what `--doctor` is for.
 
-**Experimental, and specifically so.** The protocol work is verified against
-Codex's own schemas, and the failure paths are covered by fault-injection tests,
-but the end-to-end path has been exercised against a stub rather than against a
-live `codex app-server` on a machine where one is installed. Expect the doctor
-to find things. See [docs/architecture.md](docs/architecture.md) §"Codex
+**Experimental, and specifically so.** The end-to-end path has been run
+against a real `codex app-server`: by hand on `codex-cli` 0.176.0 (Test 18 in
+findings.md), and by the live test suite that gates every release, which runs
+all three modes against the current `codex-cli` on Linux and macOS. Codex
+changes its protocol between releases, so expect the doctor to find things on a
+version not yet run. See [docs/architecture.md](docs/architecture.md) §"Codex
 workers" for the design and
 [docs/findings.md](docs/findings.md) for what was actually measured.
 
@@ -271,10 +274,11 @@ told when it will not be.
 
 **Experimental, and specifically so.** spanreed drives undocumented `agy`
 internals (the CSRF token, the wake call and the status read), tested against
-`agy` 1.5.28 on Linux. Another version gets a warning at launch and a probe that
-turns the wake off if anything has changed. macOS is built but not measured. See
-[docs/architecture.md](docs/architecture.md) §"Antigravity sessions" and
-[docs/findings.md](docs/findings.md), Tests 15 to 17.
+`agy` 1.5.28 and 1.5.29. Another version gets a warning at launch and a probe that turns
+the wake off if anything has changed. It is measured on Linux and on macOS
+(GitHub's macOS runners), and the live test suite that gates every release runs
+it on both. See [docs/architecture.md](docs/architecture.md) §"Antigravity
+sessions" and [docs/findings.md](docs/findings.md), Tests 15 to 17 and 20 to 23.
 
 ## Update
 

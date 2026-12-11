@@ -1194,4 +1194,29 @@ is **measured**.
 
 Owner decision (#171): the lock is `agy`'s when `F_GETLK` says it is held and `agy` is the
 file's one opener; another opener fails safe to `blind`. Not yet measured: that reader end to
-end, which the next `macos-agy` run checks.
+end, which the next `macos-agy` run checks (it passed: Test 23).
+
+## Test 23: the macOS lock reader end to end, and the full live suite on macOS (2026-12-11)
+
+Two `Live tests` runs at ce6b7b2 (#172, the `F_GETLK` reader): run 48789767259 (`only:
+macos-agy`) and run 48790971961 (`only: all`, Linux and macOS). Both passed. On both OSes:
+`agy` 1.5.29, Claude Code 2.1.341, `codex-cli` 0.177.1; macOS runner Darwin 25.6.0 arm64, tmux
+3.8, OpenSSH 10.5p1. Every point is **measured**, as far as the tests assert it; the raw
+platform reads are in each run's uploaded `agy-platform.txt`, not in the job log.
+
+- **The doctor passes every macOS platform check by name**, `lock_table` included:
+  `test_doctor_passes` asserts `lock_table`, `liveness`, `hook_start`, `stat` and `ports` each
+  passed, in both runs.
+- **Both G3 cases pass on macOS.** Mail sent during a turn was delivered (by the mid-turn notice
+  or the G19 re-announcement; the test accepts either). Mail sent to the idle session was rung
+  by the waker, announced, committed and answered, with `rings_undelivered` back at 0. A ring
+  needs the presence lock read, so this is the `F_GETLK` plus `lsof` reader working end to end,
+  which Test 22 left open.
+- **`agy` 1.5.29 was not in `AGY_TESTED_VERSIONS`** (then 1.5.28), so these sessions ran as an
+  untested version, with wake `on_untested` and the probe. Everything above passed through
+  that path on both OSes, so 1.5.29 was added to the list.
+- **The rest of the suite passes on macOS too** (run 48790971961, 9 of 9): a Claude Code
+  session woken by mail; a sleeper that wakes on mail, replies, sleeps and resumes; mail across
+  a real `conjoin` over `ssh` to a local `sshd`, both ways; a sleeper on the far "host" created,
+  listed, woken, slept and retired with `--host`; and the three Codex modes. The `conjoin` tests
+  simulate two hosts on one machine with two state roots (#157).

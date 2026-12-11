@@ -138,12 +138,18 @@ def test_check_version_reads_the_bare_version() -> None:
 
     assert check_version("/a", run=run) == VersionCheck("1.5.28", True, None)
 
+    def run_29(*_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], 0, stdout="1.5.29\n", stderr="")
+
+    # 1.5.29 passed the full live suite on Linux and macOS (findings.md, Test 23).
+    assert check_version("/a", run=run_29) == VersionCheck("1.5.29", True, None)
+
     def run_new(*_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess([], 0, stdout="2.0.1\n", stderr="")
 
     out = check_version("/a", run=run_new)
     assert out.version == "2.0.1" and not out.tested
-    assert out.warning is not None and "2.0.1" in out.warning and "1.5.28" in out.warning
+    assert out.warning is not None and "2.0.1" in out.warning and "1.5.28, 1.5.29" in out.warning
 
     def run_fails(*_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired("agy", 10)
