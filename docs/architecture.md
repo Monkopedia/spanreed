@@ -201,16 +201,21 @@ status" above), and `last_seen` has been shown unreliable in practice
 (`Monkopedia/spanreed#55`). Where the two disagree, the Codex mechanism is the one to copy.
 
 Two qualifications this section originally lacked. First, *observed* only works if somebody reads
-the socket — see "The idle read" below. Second, the mapping is not free: Codex reports two states
-and the bus has four, and a worker has no human to need, so `active`→`working` and `idle`→`idle` is
-the whole map; `needs_input` and `blocked` are unreachable for a Codex worker. A value outside the
-map is logged and ignored rather than guessed at. The worker also sets `working`/`idle` around each
+the socket — see "The idle read" below. Second, the mapping is not free. The schema has four
+thread states (`notLoaded`, `idle`, `systemError`, `active`) and the bus has four statuses, and they
+do not line up. A worker has no human to need, so `active`→`working` and `idle`→`idle` is the whole
+map; `needs_input` and `blocked` are unreachable for a Codex worker. **`notLoaded` and
+`systemError` are outside the map: they are logged `(unmapped)` and ignored**, and the registry
+keeps whatever it last showed. Any other value is treated the same way rather than guessed at.
+The owner has decided that `systemError` should show on the bus as `blocked`, with the reason,
+while the worker stays up (open-questions.md). That is implemented in #163; until it lands, this
+code logs and ignores it. The worker also sets `working`/`idle` around each
 turn itself as a floor. An observed transition overwrites that whenever one arrives, so the
 authoritative source still wins where it exists.
 
 The payload's `status` is a `ThreadStatus` **object** with the state in `type`, for example
 `{"type": "active", "activeFlags": ["waitingOnApproval"]}`. That is from `ServerNotification.json`
-in codex-cli 0.176.0 and was measured live (findings.md, Test 17, added by #159).
+in codex-cli 0.176.0 and was measured live (findings.md, Test 18, added by #159).
 The worker reads `type` and ignores `activeFlags`: waiting on an approval is still `working`. A bare
 string is also accepted. Until 2026-12-10 the worker read only a bare string, so on a real server
 every transition was logged `(unmapped)` and only the floor ever moved the registry.

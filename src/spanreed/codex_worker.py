@@ -1251,7 +1251,7 @@ class CodexWorker:
         raw = params.get("status")
         # codex-cli 0.176.0 sends a ThreadStatus OBJECT, {"type": "active",
         # "activeFlags": [...]} (ServerNotification.json). Reading only a bare
-        # string left every real transition unmapped (findings.md, Test 17).
+        # string left every real transition unmapped (findings.md, Test 18).
         # A bare string is still accepted; activeFlags is not read, because
         # waiting on an approval is still working.
         if isinstance(raw, dict):

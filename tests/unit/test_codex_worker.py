@@ -962,7 +962,7 @@ class TestIdleRead:
     ) -> None:
         """codex-cli 0.176.0 sends ``status`` as a ThreadStatus object, not a
         string. Reading only a string left every live transition unmapped
-        (findings.md, Test 17). The payloads are copied from that run."""
+        (findings.md, Test 18). The payloads are copied from that run."""
         stub, worker = make_worker()
         assert stub.wait_for(lambda: stub.conn is not None)
 
