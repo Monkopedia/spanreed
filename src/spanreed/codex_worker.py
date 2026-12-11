@@ -151,13 +151,13 @@ OBSERVED_STATUS: dict[str, Status] = {
 values are logged and ignored rather than guessed at."""
 
 SYSTEM_ERROR = "systemError"
+"""Not in :data:`OBSERVED_STATUS`: it maps to ``blocked`` *with a reason*, which
+a plain mapping cannot carry. See :meth:`CodexWorker._block_on_system_error`."""
 
 SYSTEM_ERROR_FOCUS_PREFIX = "BLOCKED: Codex reported systemError"
 """How a ``systemError`` reason starts in ``focus``. Registration keeps
 ``focus`` across a restart, so a restarted worker uses this to recognise and
 clear a reason its predecessor left behind."""
-"""Not in :data:`OBSERVED_STATUS`: it maps to ``blocked`` *with a reason*, which
-a plain mapping cannot carry. See :meth:`CodexWorker._block_on_system_error`."""
 
 FULL_ACCESS_BANNER = (
     "!!! MODE=full: sandbox=danger-full-access, approvalPolicy=never. This worker runs "
@@ -552,11 +552,11 @@ class CodexWorker:
         self.client.on_protocol_error = self.handle_protocol_fault
         self.thread_id: str | None = None
         self.rate_limits: dict[str, Any] | None = None
+        """Latest ``account/rateLimits/updated`` payload, or None if none seen."""
         self._blocked_reason: str | None = None
         """The ``focus`` this worker wrote when the thread reported
         ``systemError``, so it is cleared on the next transition and nothing
         else's focus is."""
-        """Latest ``account/rateLimits/updated`` payload, or None if none seen."""
         self._cursor: str | None = None
         self._registered = False
 
@@ -896,7 +896,7 @@ class CodexWorker:
                 f"worker is still on the bus and will answer again once the directory is "
                 f"restored.",
             )
-            self._set_status("idle")
+            self._set_status("idle", floor=True)
             return
 
         self._set_status("working")
@@ -935,7 +935,7 @@ class CodexWorker:
             # message would go with it.
             self.log.write(f"[codex-worker] turn/start failed: {type(exc).__name__}: {exc}")
             self._reply(message, f"[codex-worker {config.name}] the turn could not start: {exc}")
-            self._set_status("idle")
+            self._set_status("idle", floor=True)
             return
 
         body = self._reply_body(result)
@@ -946,7 +946,7 @@ class CodexWorker:
             f"reply={len(body)} chars"
         )
         self._reply(message, body)
-        self._set_status("idle")
+        self._set_status("idle", floor=True)
 
     # -- handlers ----------------------------------------------------------
 
@@ -1292,8 +1292,11 @@ class CodexWorker:
         field, so the reason goes in ``focus``, the one free-text field
         ``spanreed list`` shows beside the status. The worker sets no focus of
         its own, so nothing is overwritten. The worker stays up: a turn that
-        then fails already replies to its sender with the error, and the next
-        status transition, observed or the per-turn floor, clears both.
+        then fails already replies to its sender with the error. The
+        end-of-turn ``idle`` floor leaves this alone, because a thread usually
+        fails mid-turn and the floor would otherwise wipe it at once. The next
+        real transition clears both: an observed one, or the ``working`` set
+        when the next turn starts.
         """
         reason = (
             f"{SYSTEM_ERROR_FOCUS_PREFIX} for thread {self.thread_id}. "
@@ -1307,11 +1310,24 @@ class CodexWorker:
             f"focus set to the reason. The worker stays up. Payload: {_render(params)}"
         )
 
-    def _set_status(self, status: Status) -> None:
-        """Write a status, clearing a ``systemError`` reason this worker set."""
+    def _set_status(self, status: Status, *, floor: bool = False) -> None:
+        """Write a status, clearing a ``systemError`` reason this worker set.
+
+        ``floor`` marks the worker's own end-of-turn ``idle``. It is a floor,
+        not an observation, so it does not override an observed ``blocked``.
+        """
+        if floor and self._blocked_reason is not None:
+            self.log.write(
+                f"[codex-worker] turn ended while blocked on {SYSTEM_ERROR}; leaving blocked "
+                f"and the reason in place (the floor does not override an observed status)"
+            )
+            return
         self.store.set_status(self.config.agent_id, status)
         if self._blocked_reason is not None:
-            self.store.set_focus(self.config.agent_id, None)
+            entry = self._holder()
+            # Compare-and-clear: only the focus this worker wrote.
+            if entry is not None and entry.focus == self._blocked_reason:
+                self.store.set_focus(self.config.agent_id, None)
             self._blocked_reason = None
             self.log.write(f"[codex-worker] left blocked (now {status}); cleared the reason")
 

@@ -1036,6 +1036,41 @@ class TestIdleRead:
         assert e.status == "idle"
         assert e.focus is None
 
+    def test_a_system_error_during_a_turn_survives_the_end_of_turn_floor(
+        self, make_worker: MakeWorker, store: StateStore
+    ) -> None:
+        """A thread most likely fails mid-turn. The end-of-turn idle is a floor,
+        not an observation, so it must not wipe an observed blocked (review of
+        #163, reproduced with this stub before the fix)."""
+
+        def fails_mid_turn(stub: StubServer, msg: dict[str, Any]) -> None:
+            stub.notify(THREAD_STATUS_CHANGED, {"status": {"type": "systemError"}})
+            stub.notify(AGENT_MESSAGE_DELTA, {"delta": "partial"})
+            stub.notify("turn/completed", {})
+
+        stub, worker = make_worker(app_server(fails_mid_turn))
+        assert stub.wait_for(lambda: stub.conn is not None)
+        store.send_message(from_agent=SENDER, to_agent=worker.config.agent_id, body="hi")
+        assert worker.poll_once() == 1
+        e = next(a for a in store.list_agents() if a.agent_id == worker.config.agent_id)
+        assert e.status == "blocked"
+        assert e.focus is not None and "systemError" in e.focus
+        assert "leaving blocked" in log_of(worker)
+
+    def test_clearing_the_reason_leaves_a_focus_written_since_alone(
+        self, make_worker: MakeWorker, store: StateStore
+    ) -> None:
+        stub, worker = make_worker()
+        assert stub.wait_for(lambda: stub.conn is not None)
+        stub.notify(THREAD_STATUS_CHANGED, {"status": {"type": "systemError"}})
+        worker.poll_once()
+        store.set_focus(worker.config.agent_id, "written by someone after the error")
+        stub.notify(THREAD_STATUS_CHANGED, {"status": {"type": "idle"}})
+        worker.poll_once()
+        e = next(a for a in store.list_agents() if a.agent_id == worker.config.agent_id)
+        assert e.status == "idle"
+        assert e.focus == "written by someone after the error"
+
     def test_a_restarted_worker_clears_its_predecessors_reason(
         self, make_worker: MakeWorker, store: StateStore
     ) -> None:
