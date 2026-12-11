@@ -39,7 +39,7 @@ The full comparison, the version details, and a hazard to know before moving a f
 to native messaging (sessions in mixed permission modes stop hearing each other) are
 in [docs/native-messaging.md](docs/native-messaging.md).
 
-> **Status**: alpha. Published on PyPI (`spanreed-bus`) and in daily use. Sleepers, cross-host messaging, and Codex workers are newer and marked experimental below; Codex workers have only been exercised end to end against a stub. Not on the official Claude Code marketplace.
+> **Status**: alpha. Published on PyPI (`spanreed-bus`) and in daily use. Sleepers, cross-host messaging, Codex workers and Antigravity sessions are newer and marked experimental below; Codex workers have only been exercised end to end against a stub. Not on the official Claude Code marketplace.
 
 Named after the [spanreed](https://stormlightarchive.fandom.com/wiki/Spanreed): a paired magical writing tool from the Stormlight Archive that transmits text across vast distances. One side writes, the other side reads.
 
@@ -234,6 +234,47 @@ live `codex app-server` on a machine where one is installed. Expect the doctor
 to find things. See [docs/architecture.md](docs/architecture.md) §"Codex
 workers" for the design and
 [docs/findings.md](docs/findings.md) for what was actually measured.
+
+## Antigravity sessions (experimental)
+
+An **Antigravity session** is an interactive Antigravity CLI (`agy`) session on
+the bus. You sit in it as usual, and it is woken when mail arrives while it is
+idle. It needs `agy` on `$PATH` and spanreed's `agy` plugin, which ships in
+this repository:
+
+```bash
+git clone https://github.com/Monkopedia/spanreed
+agy plugin install spanreed/plugins/spanreed-agy
+```
+
+Check the machine first. The doctor makes no model call: it starts a throwaway
+`agy`, probes its server, and kills it. If `agy` itself needs a key to start
+(`GEMINI_API_KEY` when `settings.json` names the Gemini provider), the doctor
+needs it too.
+
+```bash
+spanreed agy --doctor
+```
+
+Then start a session through the launcher, not plain `agy`:
+
+```bash
+spanreed agy --name helper            # agent-helper; arguments after -- go to agy
+```
+
+A plain `agy` with the plugin installed says it is not on the bus. When mail
+arrives, the session's next model call names the senders and ids, and the agent
+reads the bodies with the spanreed MCP tools. A session that is idle is rung
+with a doorbell that starts a turn. `spanreed list` shows the session's `agy
+wake` state. Only `on` and `on_untested` mean that it will be woken. Senders are
+told when it will not be.
+
+**Experimental, and specifically so.** spanreed drives undocumented `agy`
+internals (the CSRF token, the wake call and the status read), tested against
+`agy` 1.5.28 on Linux. Another version gets a warning at launch and a probe that
+turns the wake off if anything has changed. macOS is built but not measured. See
+[docs/architecture.md](docs/architecture.md) §"Antigravity sessions" and
+[docs/findings.md](docs/findings.md), Tests 15 to 17.
 
 ## Update
 

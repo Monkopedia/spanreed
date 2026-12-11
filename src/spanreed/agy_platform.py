@@ -343,3 +343,217 @@ def holds_presence(
         presence_lock(conversation_id), timeout=timeout, platform=platform, run=run
     )
     return None if holders is None else pid in holders
+
+
+# ---------------------------------------------------------------- ports
+
+
+_LOOPBACK_V4 = "0100007F"
+_LOOPBACK_V6 = "00000000000000000000000001000000"
+_TCP_LISTEN = "0A"
+
+
+def _linux_listen_ports(pid: int) -> list[int] | None:
+    """Loopback TCP ports ``pid`` listens on: its socket inodes in ``/proc/<pid>/fd``
+    matched against the ``LISTEN`` rows of ``/proc/<pid>/net/tcp`` and ``tcp6``."""
+    try:
+        inodes: set[str] = set()
+        for fd in os.listdir(f"/proc/{pid}/fd"):
+            try:
+                target = os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if target.startswith("socket:["):
+                inodes.add(target[8:-1])
+        ports: set[int] = set()
+        for table in ("tcp", "tcp6"):
+            for line in Path(f"/proc/{pid}/net/{table}").read_text().splitlines()[1:]:
+                f = line.split()
+                if len(f) < 10 or f[3] != _TCP_LISTEN or f[9] not in inodes:
+                    continue
+                addr, _, port = f[1].partition(":")
+                if addr in (_LOOPBACK_V4, _LOOPBACK_V6):
+                    ports.add(int(port, 16))
+    except OSError:
+        return None
+    return sorted(ports)
+
+
+def _darwin_listen_ports(pid: int, timeout: float, run: RunFn | None) -> list[int] | None:
+    """``lsof -b -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn``, keeping ``127.0.0.1`` and
+    ``[::1]`` (designed, not measured)."""
+    result = (run or run_bounded)(
+        ["lsof", "-b", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"], timeout
+    )
+    if result is None:
+        return None
+    rc, out = result
+    if rc not in (0, 1):
+        return None
+    ports: set[int] = set()
+    for line in out.splitlines():
+        if not line.startswith("n"):
+            continue
+        host, _, port = line[1:].rpartition(":")
+        if host in ("127.0.0.1", "[::1]") and port.isdecimal():
+            ports.add(int(port))
+    return sorted(ports)
+
+
+def listen_ports(
+    pid: int, *, timeout: float, platform: Platform | None = None, run: RunFn | None = None
+) -> list[int] | None:
+    """The ``ports`` check: ``pid``'s loopback listening ports, or ``None`` if unreadable."""
+    platform = platform or current_platform()
+    if platform == "linux":
+        return _linux_listen_ports(pid)
+    if platform == "darwin":
+        return _darwin_listen_ports(pid, timeout, run)
+    return None
+
+
+# ---------------------------------------------------------------- presence locks held
+
+
+def presence_locks_held(
+    pid: int,
+    *,
+    timeout: float,
+    platform: Platform | None = None,
+    run: RunFn | None = None,
+    locks_text: str | None = None,
+) -> set[str] | None:
+    """Every conversation whose presence lock ``pid`` holds, or ``None`` if unreadable.
+
+    Linux: one read of ``/proc/locks`` against the inodes in the presence
+    directory. macOS: one ``lsof -b -F pfln -- <every presence lock>``, the
+    ``lock_table`` form for all the lock files at once, keeping the files whose
+    ``l`` field is set for ``pid`` (designed, not measured). One process per
+    cycle, as the waker's bound allows.
+    """
+    platform = platform or current_platform()
+    directory = presence_dir()
+    if platform == "linux":
+        try:
+            text = locks_text if locks_text is not None else Path("/proc/locks").read_text()
+            names: dict[tuple[int, int, int], str] = {}
+            if directory.is_dir():
+                for entry in directory.iterdir():
+                    if entry.suffix != ".lock":
+                        continue
+                    try:
+                        st = entry.stat()
+                    except FileNotFoundError:
+                        continue
+                    names[(os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)] = entry.stem
+        except OSError:
+            return None
+        held: set[str] = set()
+        for line in text.splitlines():
+            f = line.split()
+            if "->" in f or len(f) < 6 or f[1] != "FLOCK" or f[4] != str(pid):
+                continue
+            try:
+                major, minor, inode = f[5].split(":")
+                key = (int(major, 16), int(minor, 16), int(inode))
+            except ValueError:
+                continue
+            if key in names:
+                held.add(names[key])
+        return held
+    if platform == "darwin":
+        try:
+            files = sorted(str(p) for p in directory.glob("*.lock")) if directory.is_dir() else []
+        except OSError:
+            return None
+        if not files:
+            return set()
+        result = (run or run_bounded)(["lsof", "-b", "-F", "pfln", "--", *files], timeout)
+        if result is None:
+            return None
+        rc, out = result
+        # lsof exits 1 when any named file is open by nobody, and still lists the
+        # ones that are open: stale lock files of ended conversations stay on disk,
+        # so rc 1 with output is an answer (review 6290753146).
+        if rc not in (0, 1):
+            return None
+        held: set[str] = set()
+        current = -1
+        lock = ""
+        for line in out.splitlines():
+            if not line or line[0] not in "pfln":
+                return None  # output that does not parse cannot answer
+            if line.startswith("p"):
+                if not line[1:].isdecimal():
+                    return None
+                current = int(line[1:])
+            elif line.startswith("f"):
+                lock = ""
+            elif line.startswith("l"):
+                lock = line[1:].strip()
+            elif line.startswith("n") and lock and current == pid:
+                path = Path(line[1:])
+                if path.suffix == ".lock":
+                    held.add(path.stem)
+        return held
+    return None
+
+
+# ---------------------------------------------------------------- self-tests
+
+
+_FLOCK_CHILD = (
+    "import fcntl, sys\n"
+    "f = open(sys.argv[1])\n"
+    "fcntl.flock(f, fcntl.LOCK_EX)\n"
+    "print('held', flush=True)\n"
+    "sys.stdin.read()\n"
+)
+
+
+def lock_table_selftest(
+    workdir: Path, *, timeout: float = 3.0, platform: Platform | None = None
+) -> str | None:
+    """The ``lock_table`` self-test: ``None`` if it passes, else the reason.
+
+    A child process takes an ``flock`` on a temporary file. The reader must
+    report it held by that child, then not held once the child has released
+    it. This catches a reader that answers wrongly instead of failing, such as
+    an ``lsof`` that does not report ``flock`` locks at all (architecture.md,
+    "The waker tests the lock reader at launch").
+    """
+    workdir.mkdir(parents=True, exist_ok=True)
+    target = workdir / f"lock-selftest.{os.getpid()}"
+    target.write_text("")
+    child = None
+    try:
+        child = subprocess.Popen(
+            [sys.executable, "-c", _FLOCK_CHILD, str(target)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        assert child.stdout is not None and child.stdin is not None
+        if child.stdout.readline().strip() != "held":
+            return "the test child could not take its lock"
+        held = lock_holders(target, timeout=timeout, platform=platform)
+        if held is None:
+            return "the lock table could not be read"
+        if child.pid not in held:
+            return f"the reader did not see the test child's lock (it saw {sorted(held)})"
+        child.stdin.close()
+        child.wait(timeout=timeout)
+        after = lock_holders(target, timeout=timeout, platform=platform)
+        if after is None:
+            return "the lock table could not be read after release"
+        if child.pid in after:
+            return "the reader still saw the lock after the child released it"
+        return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"the self-test failed to run: {exc}"
+    finally:
+        if child is not None and child.poll() is None:
+            child.kill()
+            child.wait()
+        target.unlink(missing_ok=True)

@@ -6,14 +6,17 @@ import io
 import json
 import os
 import subprocess
+import time
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn
 
 import pytest
 
-from spanreed import agy_launcher, cli
+from spanreed import agy_launcher, agy_platform, cli
 from spanreed.agy_launcher import (
+    TOKEN_ENV,
     LaunchRefused,
     VersionCheck,
     check_version,
@@ -208,13 +211,72 @@ def test_run_execs_agy_with_the_environment(
         calls.append((path, argv, env))
         raise Exec
 
+    spawned: list[tuple[int, dict[str, str]]] = []
+
+    def spawn(pid: int, environ: Mapping[str, str]) -> int:
+        spawned.append((pid, dict(environ)))
+        return os.getpid()  # a live pid, so its start time can be recorded
+
     err = io.StringIO()
     with pytest.raises(Exec):
-        agy_launcher.run(name="w", agy_args=["-c"], store=store, stderr=err, execve=execve)
+        agy_launcher.run(
+            name="w", agy_args=["-c"], store=store, stderr=err, execve=execve, spawn=spawn
+        )
     ((path, argv, env),) = calls
     assert path == "/opt/bin/agy" and argv == ["/opt/bin/agy", "-c"]
     assert env["SPANREED_AGY_SESSION"] == str(os.getpid())
-    assert "agent-w registered" in err.getvalue()
+    assert "agent-w registered" in err.getvalue() and "its waker is pid" in err.getvalue()
+    ((pid, _env),) = spawned
+    assert pid == os.getpid()
+    record = store.agy.read(pid)
+    assert record is not None and record.waker_pid == os.getpid()
+    assert record.waker_pid_start == agy_platform.start_time(os.getpid())
+
+
+def test_run_still_execs_agy_when_the_waker_cannot_start(
+    store: StateStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(agy_launcher.shutil, "which", which_agy)
+    monkeypatch.setattr(agy_launcher, "check_version", version_is_tested)
+
+    class Exec(Exception):
+        pass
+
+    def execve(path: str, argv: list[str], env: dict[str, str]) -> NoReturn:
+        raise Exec
+
+    def spawn(pid: int, environ: Mapping[str, str]) -> int:
+        raise OSError("fork failed")
+
+    err = io.StringIO()
+    with pytest.raises(Exec):
+        agy_launcher.run(name="w", agy_args=[], store=store, stderr=err, execve=execve, spawn=spawn)
+    assert "its waker did NOT start (fork failed)" in err.getvalue()
+    (agent,) = store.list_agents()
+    assert agent.agy is not None and agent.agy.wake == "waker_dead"
+
+
+# pytest runs threads; the launcher does not. The forked child only calls setsid,
+# fork, dup2 and execve, which is safe either way.
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
+def test_spawn_waker_double_forks_away_from_this_process(state_root: Path) -> None:
+    # The waker must not be this process's child (so agy, after the exec, never has
+    # to reap it), and it must not carry the token in its environment.
+    missing_pid = 2**22 + 7  # no record: the waker logs why and exits
+    env = {**os.environ, "SPANREED_STATE_ROOT": str(state_root), TOKEN_ENV: "secret"}
+    waker = agy_launcher.spawn_waker(missing_pid, env)
+    assert waker > 0
+    with pytest.raises(ChildProcessError):
+        os.waitpid(waker, os.WNOHANG)
+    log = state_root / "agy" / f"{missing_pid}.log"
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and "is missing" not in (
+        log.read_text() if log.exists() else ""
+    ):
+        time.sleep(0.05)
+    assert "is missing" in log.read_text()
+    assert "secret" not in log.read_text()
 
 
 def test_cli_refusal_exits_1(
@@ -344,6 +406,24 @@ class TestVerdict:
         store.register_agent("agy-w", "/w", os.getpid(), "agent-agy-w")
         (r,) = store.list_agents()
         assert r.agy is None
+
+    def test_the_waker_writes_wake_onto_its_own_row(self, store: StateStore) -> None:
+        start = agy_platform.start_time(os.getpid())
+        store.register_agent("agy-w", "/w", os.getpid(), "agent-agy-w", agy=AgyRow(wake="on"))
+        assert store.set_agy_wake("agent-agy-w", os.getpid(), start, AgyRow(wake="held", note="n"))
+        doc = (store.root / "registry.json").read_text()
+        assert '"held"' in doc
+
+    def test_the_waker_leaves_a_taken_over_row_alone(self, store: StateStore) -> None:
+        start = agy_platform.start_time(os.getpid())
+        store.register_agent("agy-w", "/w", os.getpid(), "agent-agy-w")  # no agy field
+        assert not store.set_agy_wake("agent-agy-w", os.getpid(), start, AgyRow(wake="on"))
+        store.register_agent("agy-w", "/w", os.getpid(), "agent-agy-w", agy=AgyRow(wake="on"))
+        assert not store.set_agy_wake("agent-agy-w", os.getppid(), start, AgyRow(wake="off"))
+        assert not store.set_agy_wake(
+            "agent-agy-w", os.getpid(), (start or 0) + 1, AgyRow(wake="off")
+        )
+        assert '"off"' not in (store.root / "registry.json").read_text()
 
     def test_a_recycled_pid_clears_the_field(self, store: StateStore) -> None:
         """Same pid, different start time: another process, so not the session's own row."""

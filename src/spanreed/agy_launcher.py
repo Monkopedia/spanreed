@@ -212,6 +212,58 @@ def prepare(
     return Prepared([agy_path, *agy_args], env, record, version.warning)
 
 
+def spawn_waker(pid: int, environ: Mapping[str, str]) -> int:
+    """Double-fork the waker and return its pid (architecture.md, launcher step 7).
+
+    The child calls ``setsid`` and forks the waker, then exits at once; this
+    process reaps the child. The waker is then reparented to init (or the
+    nearest subreaper), which reaps it when it dies, so a dead waker never
+    lingers as a zombie under ``agy``. In its own session it is outside the
+    terminal's foreground process group, so Ctrl-C at the ``agy`` prompt does
+    not reach it.
+    """
+    argv = [sys.executable, "-m", "spanreed.agy_waker", str(pid)]
+    env = {k: v for k, v in environ.items() if k != TOKEN_ENV}
+    r, w = os.pipe()
+    child = os.fork()
+    if child == 0:  # pragma: no cover - runs in the forked child
+        try:
+            os.close(r)
+            os.setsid()
+            waker = os.fork()
+            if waker == 0:
+                os.close(w)
+                devnull = os.open(os.devnull, os.O_RDWR)
+                for fd in (0, 1, 2):
+                    os.dup2(devnull, fd)
+                os.execve(argv[0], argv, env)
+            os.write(w, str(waker).encode())
+        finally:
+            os._exit(0)
+    os.close(w)
+    data = b""
+    while chunk := os.read(r, 64):
+        data += chunk
+    os.close(r)
+    os.waitpid(child, 0)
+    if not data.isdigit():
+        raise OSError("the waker could not be started")
+    return int(data)
+
+
+def record_waker(store: StateStore, pid: int, waker_pid: int) -> None:
+    def change() -> None:
+        record = store.agy.read(pid)
+        if record is None:
+            return
+        record.waker_pid = waker_pid
+        record.waker_pid_start = agy_platform.start_time(waker_pid)
+        store.agy.write(record)
+
+    with store.agy.lock(pid, timeout=5.0):
+        change()
+
+
 def run(
     *,
     name: str | None,
@@ -219,6 +271,7 @@ def run(
     store: StateStore | None = None,
     stderr: TextIO | None = None,
     execve: Callable[[str, list[str], dict[str, str]], NoReturn] = os.execve,
+    spawn: Callable[[int, Mapping[str, str]], int] = spawn_waker,
 ) -> int:
     """``spanreed agy``. Returns an exit code on refusal; otherwise ``exec``s ``agy``."""
     err = stderr or sys.stderr
@@ -230,10 +283,17 @@ def run(
         return 1
     if prepared.warning:
         print(prepared.warning, file=err)
+    pid = prepared.record.pid
+    try:
+        waker = spawn(pid, prepared.env)
+        record_waker(store, pid, waker)
+        started = f"its waker is pid {waker} (log: {store.agy.log_path(pid)})"
+    except OSError as exc:
+        # agy still runs: the row reads waker_dead, so senders are told it will
+        # not be woken, and the hook still announces mail at the next turn.
+        started = f"its waker did NOT start ({exc}); mail is shown at the next turn, not rung"
     print(
-        f"spanreed agy: {prepared.record.agent_id} registered (pid {prepared.record.pid}). "
-        f"Mail is announced at the session's next model call; the live wake (ringing an "
-        f"idle session) is not built yet in this spanreed.",
+        f"spanreed agy: {prepared.record.agent_id} registered (pid {pid}); {started}.",
         file=err,
     )
     err.flush()
