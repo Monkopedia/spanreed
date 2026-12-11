@@ -1,4 +1,6 @@
 name: Live tests
+# A subset run must not pass for a full one: the subset is in the run and job names.
+run-name: Live tests (${{ inputs.only || 'all' }})
 
 # Runs tests/live/ against the real Claude Code, agy and Codex CLIs and their
 # models (#157). It never runs on a pull request or a branch push: the release
@@ -28,6 +30,7 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.only == 'linux' && '["ubuntu-latest"]' || startsWith(inputs.only, 'macos') && '["macos-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
+    name: live (${{ matrix.os }}, ${{ inputs.only || 'all' }})
     runs-on: ${{ matrix.os }}
     environment: live-tests
     permissions:

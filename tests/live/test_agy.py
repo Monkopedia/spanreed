@@ -133,9 +133,10 @@ def platform_reads(seen: list[dict[str, Any]]) -> str:
     presence = Path.home() / ".gemini" / "antigravity-cli" / "presence"
     locks = sorted(str(p) for p in presence.glob("*.lock")) if presence.is_dir() else []
     if sys.platform == "darwin":
+        # With no file named, lsof lists every open file: name the locks or skip it.
+        by_lock = [["lsof", "-b", "-F", "pfln", "--", *locks], ["lsof", "-F", "pfln", "--", *locks]]
         commands = [
-            ["lsof", "-b", "-F", "pfln", "--", *locks],
-            ["lsof", "-F", "pfln", "--", *locks],
+            *(by_lock if locks else []),
             ["lsof", "-b", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"],
             ["ps", "-o", "pid,ppid,lstart,stat,args", "-p", str(pid)],
         ]
@@ -164,7 +165,7 @@ def trace_spanreed(directory: Path, trace: Path) -> Path:
         wrapper = directory / name
         wrapper.write_text(
             "#!/bin/sh\n"
-            f'{{ echo "$(date -u +%T.%N) {name} pid=$$ ppid=$PPID'
+            f'{{ echo "$(date -u +%T.%N | sed "s/[.]N$//") {name} pid=$$ ppid=$PPID'
             " parent=$(ps -o args= -p $PPID 2>/dev/null)"
             " session=${SPANREED_AGY_SESSION:-unset} root=${SPANREED_STATE_ROOT:-unset}"
             ' args=$*"; }'
