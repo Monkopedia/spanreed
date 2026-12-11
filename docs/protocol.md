@@ -380,7 +380,7 @@ it.
 **Hooks** (built, #140 stage 2). The plugin's `hooks.json` runs `exec spanreed agy-hook session-start|stop` and, for
 PreInvocation, `exec ./pre-invocation.sh`, a POSIX `sh` shim that reads `agy/<pid>.fast` and either prints `{}` or `exec`s
 `spanreed agy-hook pre-invocation` (G16). Each command starts with `exec`, so the hook's parent is `agy` whatever `/bin/sh` is. Each reads `agy`'s hook JSON on stdin and writes `{}` or
-`{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}` to stdout. A SessionStart
+`{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}` to stdout. The notice text, and the waker's doorbell, end with "If you don't already know how to handle inbound bus messages, read the policy at `<state_root>/disposition-policy.md`, then act on it.", with the state root spelled out. A SessionStart
 that finds no session writes `{"injectSteps": [{"errorMessage": {"userMessage": "..."}}]}`
 instead, a line for the person that the model does not read. `agy` parses that
 output strictly (protojson), so no other key may appear.

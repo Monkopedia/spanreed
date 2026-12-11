@@ -231,6 +231,8 @@ def test_run_execs_agy_with_the_environment(
     record = store.agy.read(pid)
     assert record is not None and record.waker_pid == os.getpid()
     assert record.waker_pid_start == agy_platform.start_time(os.getpid())
+    # Every notice points at this file, so the launch writes it.
+    assert (store.root / "disposition-policy.md").read_text().startswith("# Spanreed bus")
 
 
 def test_run_still_execs_agy_when_the_waker_cannot_start(

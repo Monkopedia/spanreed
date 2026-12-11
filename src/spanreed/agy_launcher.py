@@ -284,6 +284,10 @@ def run(
     if prepared.warning:
         print(prepared.warning, file=err)
     pid = prepared.record.pid
+    # Every notice points at the disposition policy file (agy_hooks.notice_text).
+    from spanreed.cli import _write_disposition_policy  # pyright: ignore[reportPrivateUsage]
+
+    _write_disposition_policy(store.root)
     try:
         waker = spawn(pid, prepared.env)
         record_waker(store, pid, waker)

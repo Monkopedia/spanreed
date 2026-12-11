@@ -855,7 +855,10 @@ Delivery has two parts, and only one of them is trusted to say the mail arrived:
   `recv_messages(agent_id=..., since_msg_id=...)`, skip any id already read, and reply with **the
   spanreed** `send_message`. (`agy` has a `send_message` tool of its own. A plugin's tools are
   namespaced as `<plugin>_<server>/<tool>`, here `spanreed-agy_spanreed/send_message`, so the
-  names do not collide; measured, Test 16.) **No message body goes in it.** Only
+  names do not collide; measured, Test 16.) It ends with the same policy pointer as a Claude
+  inbox Monitor event, at the bus's real state root: "If you don't already know how to handle
+  inbound bus messages, read the policy at `<state_root>/disposition-policy.md`, then act on
+  it." `spanreed agy` writes that file at every launch. **No message body goes in it.** Only
   this path counts mail as delivered, because only its output is handed to `agy` for that model
   call. It uses documented hook behaviour only.
 - **The ring only wakes.** The waker's `SendAgentMessage` exists to start a turn in an idle

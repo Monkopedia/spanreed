@@ -277,6 +277,8 @@ class TestRinging:
         assert ring["recipient"] == CONV and ring["senderId"] == "spanreed"
         assert ring["displayTitle"] == f"spanreed: mail for {AGENT}"
         assert m in ring["content"] and "SECRET BODY" not in ring["content"]
+        policy = live.store.root / "disposition-policy.md"
+        assert ring["content"].endswith(f"read the policy at {policy}, then act on it.")
         assert live.record.rings_undelivered == 1
 
     def test_no_mail_no_ring(self, live: Rig) -> None:
