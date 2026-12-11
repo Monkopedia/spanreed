@@ -274,7 +274,7 @@ told when it will not be.
 
 **Experimental, and specifically so.** spanreed drives undocumented `agy`
 internals (the CSRF token, the wake call and the status read), tested against
-`agy` 1.5.28. Another version gets a warning at launch and a probe that turns
+`agy` 1.5.28 and 1.5.29. Another version gets a warning at launch and a probe that turns
 the wake off if anything has changed. It is measured on Linux and on macOS
 (GitHub's macOS runners), and the live test suite that gates every release runs
 it on both. See [docs/architecture.md](docs/architecture.md) §"Antigravity

@@ -1212,8 +1212,9 @@ platform reads are in each run's uploaded `agy-platform.txt`, not in the job log
   by the waker, announced, committed and answered, with `rings_undelivered` back at 0. A ring
   needs the presence lock read, so this is the `F_GETLK` plus `lsof` reader working end to end,
   which Test 22 left open.
-- **`agy` 1.5.29 is not in `AGY_TESTED_VERSIONS`** (1.5.28), so these sessions ran as an
-  untested version, under the probe.
+- **`agy` 1.5.29 was not in `AGY_TESTED_VERSIONS`** (then 1.5.28), so these sessions ran as an
+  untested version, with wake `on_untested` and the probe. Everything above passed through
+  that path on both OSes, so 1.5.29 was added to the list.
 - **The rest of the suite passes on macOS too** (run 48790971961, 9 of 9): a Claude Code
   session woken by mail; a sleeper that wakes on mail, replies, sleeps and resumes; mail across
   a real `conjoin` over `ssh` to a local `sshd`, both ways; a sleeper on the far "host" created,

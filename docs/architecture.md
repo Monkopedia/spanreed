@@ -1379,7 +1379,8 @@ can arrange that themselves, and these checks still apply to whatever binary run
 launch:
 
 1. **Version check.** `agy --version` prints the bare version (`1.5.28`). The launcher compares it
-   with `AGY_TESTED_VERSIONS`, a list in spanreed's source that starts as `{"1.5.28"}`. If the
+   with `AGY_TESTED_VERSIONS`, a list in spanreed's source that started as `{"1.5.28"}` and holds
+   `{"1.5.28", "1.5.29"}` since 1.5.29 passed the live suite (findings.md, Test 23). If the
    version is not on the list, a loud warning goes to stderr before the `exec`. It names the
    version, the tested list and what is at risk (the live wake, the status), and the launch
    continues.
@@ -1593,7 +1594,7 @@ kept here, with the answer, so the list's numbering stays stable.
     doctor, and the waker rings an idle session through it, on a macOS runner (#171). Still
     open: whether another user can read `agy`'s environment through `ps`, which the doctor
     does not cover, and a run on a Mac outside CI.
-16. Any `agy` version but 1.5.28.
+16. Any `agy` version but 1.5.28 and 1.5.29.
 
 **Acceptance tests before merge.** The owner made G3 conditional on these. The implementation
 does not merge until both pass against a real `agy`:
