@@ -259,6 +259,33 @@ def test_run_still_execs_agy_when_the_waker_cannot_start(
     assert agent.agy is not None and agent.agy.wake == "waker_dead"
 
 
+def test_run_refuses_before_registering_when_the_policy_cannot_be_written(
+    store: StateStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(agy_launcher.shutil, "which", which_agy)
+    monkeypatch.setattr(agy_launcher, "check_version", version_is_tested)
+    from spanreed import cli
+
+    def fail(*_a: object, **_k: object) -> None:
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(cli, "write_private_text", fail)
+
+    def execve(path: str, argv: list[str], env: dict[str, str]) -> NoReturn:
+        raise AssertionError("agy must not start")
+
+    def spawn(pid: int, environ: Mapping[str, str]) -> int:
+        raise AssertionError("no waker either")
+
+    err = io.StringIO()
+    code = agy_launcher.run(
+        name="w", agy_args=[], store=store, stderr=err, execve=execve, spawn=spawn
+    )
+    assert code == 1 and "cannot write the disposition policy file" in err.getvalue()
+    assert store.list_agents() == [] and store.agy.read(os.getpid()) is None
+
+
 # pytest runs threads; the launcher does not. The forked child only calls setsid,
 # fork, dup2 and execve, which is safe either way.
 @pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")

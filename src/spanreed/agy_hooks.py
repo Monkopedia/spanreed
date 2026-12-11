@@ -50,9 +50,10 @@ deadline is shorter to make up for it, and the hard limit lands that much late
 (still before ``agy``'s 5 s timeout)."""
 LOCK_WAIT_S = 2.0
 NOTICE_MAX_LINES = 20
-POLICY_FILE = "disposition-policy.md"
 """How many messages a notice names one by one; the rest are counted. Bounds the
 notice's size for a long backlog, which ``recv_messages`` returns in full."""
+POLICY_FILE = "disposition-policy.md"
+"""Under the state root; every notice points at it, and ``spanreed agy`` writes it."""
 
 EMPTY = "{}"
 

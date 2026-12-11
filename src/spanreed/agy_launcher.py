@@ -276,6 +276,15 @@ def run(
     """``spanreed agy``. Returns an exit code on refusal; otherwise ``exec``s ``agy``."""
     err = stderr or sys.stderr
     store = store or StateStore()
+    # Every notice points at the disposition policy file (agy_hooks.notice_text).
+    # Written before anything is registered, so a failure leaves nothing behind.
+    from spanreed.cli import _write_disposition_policy  # pyright: ignore[reportPrivateUsage]
+
+    try:
+        _write_disposition_policy(store.root)
+    except OSError as exc:
+        print(f"spanreed agy: cannot write the disposition policy file: {exc}", file=err)
+        return 1
     try:
         prepared = prepare(store, name=name, agy_args=agy_args, cwd=Path.cwd(), environ=os.environ)
     except LaunchRefused as exc:
@@ -284,10 +293,6 @@ def run(
     if prepared.warning:
         print(prepared.warning, file=err)
     pid = prepared.record.pid
-    # Every notice points at the disposition policy file (agy_hooks.notice_text).
-    from spanreed.cli import _write_disposition_policy  # pyright: ignore[reportPrivateUsage]
-
-    _write_disposition_policy(store.root)
     try:
         waker = spawn(pid, prepared.env)
         record_waker(store, pid, waker)
