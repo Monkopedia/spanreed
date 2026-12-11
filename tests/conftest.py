@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -11,6 +12,10 @@ import pytest
 from spanreed import sleeper_runner
 from spanreed import store as store_module
 from spanreed.store import StateStore
+
+# The live suite (tests/live/) calls real models and writes to $HOME, so a plain
+# `pytest` or `make check` never collects it. `make live` sets SPANREED_LIVE=1.
+collect_ignore = [] if os.environ.get("SPANREED_LIVE") == "1" else ["live"]
 
 
 @pytest.fixture

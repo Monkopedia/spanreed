@@ -1,0 +1,92 @@
+name: Live tests
+
+# Runs tests/live/ against the real Claude Code, agy and Codex CLIs and their
+# models (#157). It never runs on a pull request or a branch push: the release
+# workflow calls it before publishing, and it can be started by hand. Its job uses
+# the `live-tests` environment, whose deployment policy admits only main and v*
+# tags, so a run from any other ref is refused before it can read the keys.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    environment: live-tests
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    env:
+      SPANREED_LIVE_DISPOSABLE_HOME: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install the CLIs
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q tmux openssh-server
+          # A non-root sshd still wants the privilege separation directory.
+          sudo mkdir -p /run/sshd
+          # Ubuntu's AppArmor forbids unprivileged user namespaces, which Codex's
+          # Linux sandbox uses; without this every sandboxed command fails, and
+          # the confinement tests would measure the runner instead of Codex.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          npm install -g @anthropic-ai/claude-code @openai/codex
+          curl -fsSL https://antigravity.google/cli/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Record versions
+        run: |
+          claude --version
+          codex --version
+          agy --version
+          tmux -V
+          ssh -V
+
+      - name: Live tests
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          export SPANREED_LIVE_ARTIFACTS="$RUNNER_TEMP/live-artifacts"
+          make live PYTEST_ARGS="-v -rs --basetemp=$RUNNER_TEMP/live-tmp"
+
+      # Before anything is uploaded: no key, by value or by shape, in the files to
+      # upload or in the suite's temp tree (state roots, worker and waker logs).
+      # The key files the suite writes live under HOME and are not scanned or uploaded.
+      - name: Check for leaked keys
+        id: guard
+        if: always()
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: >-
+          uv run python tests/live/leak_guard.py
+          "$RUNNER_TEMP/live-artifacts" "$RUNNER_TEMP/live-tmp"
+
+      - name: Upload logs
+        if: always() && steps.guard.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-logs
+          path: ${{ runner.temp }}/live-artifacts
+          if-no-files-found: ignore

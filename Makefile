@@ -1,4 +1,4 @@
-.PHONY: install install-dev uninstall test lint fmt fmt-check check clean experiment-monitor experiment-cross-session help
+.PHONY: install install-dev uninstall test lint fmt fmt-check check live clean experiment-monitor experiment-cross-session help
 
 UV := uv
 PYTHON := $(UV) run python
@@ -13,6 +13,8 @@ help:
 	@echo "  make fmt             - run ruff format + ruff check --fix"
 	@echo "  make fmt-check       - verify formatting without modifying"
 	@echo "  make check           - fmt-check + lint + test (CI parity)"
+	@echo "  make live            - live tests against real Claude Code, agy and Codex (costs money;"
+	@echo "                         needs bwrap, or a disposable HOME; see docs/development.md)"
 	@echo "  make clean           - remove build/cache artifacts"
 	@echo "  make experiment-monitor          - launch the bus-test plugin"
 	@echo "  make experiment-cross-session    - print instructions for the cross-session test"
@@ -44,6 +46,10 @@ fmt-check:
 	$(UV) run ruff check
 
 check: fmt-check lint test
+
+# Calls real models with the keys in the environment. Never part of `check`.
+live:
+	tests/live/run.sh $(PYTEST_ARGS)
 
 clean:
 	rm -rf build/ dist/ .pytest_cache/ .ruff_cache/ .pyright/ src/*.egg-info/

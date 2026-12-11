@@ -49,8 +49,17 @@ jobs:
       - name: Test
         run: uv run pytest
 
-  publish:
+  # Live tests against the real Claude Code, agy and Codex (#157). A separate
+  # workflow, also runnable by hand; its job holds the `live-tests` environment and
+  # its keys. After `check`, so a tag with failing checks spends nothing on models.
+  live:
     needs: check
+    permissions:
+      contents: read
+    uses: ./.github/workflows/live.yml
+
+  publish:
+    needs: [check, live]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
