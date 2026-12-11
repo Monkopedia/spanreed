@@ -636,9 +636,9 @@ person validates them on a Mac (below).
 | Check (as `--doctor` names it) | Linux (measured unless noted) | macOS (designed, not measured) | If it cannot answer |
 |---|---|---|---|
 | `ports` | `/proc/<pid>/fd` socket inodes against `/proc/<pid>/net/tcp`, `tcp6` | `lsof -b -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn` (3 s timeout, child killed), keeping `127.0.0.1` and `[::1]` | no port: wake `off`, "port lookup failed: <reason>" |
-| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (not measured) | `lsof -b -F pfl <lock file>` (3 s timeout in the waker, the deadline's remainder in a hook; child killed), the `l` (lock) field for `agy`'s pid | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later: a hook ignores that event; the waker sets `blind`, "presence lock unreadable", for that cycle and does not ring |
+| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (measured, Test 16) | `lsof -b -F pfl <lock file>` (3 s timeout in the waker, the deadline's remainder in a hook; child killed), the `l` (lock) field for `agy`'s pid | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later: a hook ignores that event; the waker sets `blind`, "presence lock unreadable", for that cycle and does not ring |
 | `liveness` (alive, zombie, start time) | `kill(pid, 0)`; `/proc/<pid>/stat` state and field 22 (clock ticks since boot) | `kill(pid, 0)`; `sysctl` `kern.proc.pid.<pid>` through `ctypes`: `p_stat` (`SZOMB` is a zombie) and `p_starttime` (microseconds since the epoch) | see "Liveness that cannot answer" below; never a deletion |
-| `hook_start` (the hook's own start time, for its deadline) | `/proc/self/stat` field 22 | the same `sysctl` read, on its own pid | the deadline is 2.5 s from Python's start instead of 3 s from the process's |
+| `hook_start` (the hook's own start time, for its deadline) | `/proc/self/stat` field 22 | the same `sysctl` read, on its own pid | the deadline is 2.5 s from when the hook module loads (about 0.1-0.2 s after the process starts) instead of 3 s from the process's start, so the 4.5 s hard limit lands that much late, still before `agy`'s 5 s timeout |
 | `stat` (the shim's size and inode) | `stat -c '%s %i'` | `stat -f '%z %i'` | the shim `exec`s Python, which reads the inbox itself |
 
 - **One start-time form per platform, for writing and for comparing.** `pid_start`,
@@ -731,7 +731,7 @@ shown (findings.md, Test 16).
   turn, so it costs little.
 - **PreInvocation** runs before every model call, through a small `sh` shim (G16). It settles the previous notice and injects a
   notice of new mail, which is the only way mail gets delivered (see "Delivery"). It exits early
-  only when nothing is pending or past the marker and the inbox has not grown. It costs about
+  only when nothing is pending or past the marker and the inbox has not grown. It costs
   about 2 ms when the shim skips and about 120 ms when it runs Python (see "What this costs").
 - **The MCP server** is `spanreed-mcp` in the plugin's `mcp_config.json`. `agy` starts it once
   per process, at the first prompt, with the plugin directory as its cwd. It does not restart it
@@ -760,10 +760,10 @@ The cost: a `spanreed` command the **agent runs in its shell** has a shell as it
 does not pass, and it resolves the way any unanchored caller does (the cwd). An `agy` agent
 uses the MCP tools, which are unaffected. The SessionStart text says so.
 
-The MCP server's environment was checked only for `ANTIGRAVITY_*` and `PLUGIN_*` names, so
-whether it inherits `SPANREED_AGY_SESSION` is **not verified**. Hooks inherit the launch
-environment (measured). It is item 2 of "Not verified yet (Antigravity)". The tools that take an
-explicit `agent_id`, `send_message` and `recv_messages`, are unaffected either way.
+The MCP server inherits `SPANREED_AGY_SESSION`, and its parent is `agy`, so it passes the rule;
+hooks inherit the launch environment too (both measured, findings.md Test 16). The tools that
+take an explicit `agent_id`, `send_message` and `recv_messages`, would be unaffected either
+way.
 
 ### Which conversation
 
@@ -799,8 +799,9 @@ Delivery has two parts, and only one of them is trusted to say the mail arrived:
   it injects a notice as a `systemMessage` in that call's `injectSteps`. The notice names each
   message's sender and `msg_id`, and it says: call the spanreed MCP server's
   `recv_messages(agent_id=..., since_msg_id=...)`, skip any id already read, and reply with **the
-  spanreed** `send_message`. (`agy` has a `send_message` tool of its own, and how it namespaces a
-  plugin's tools when the names collide was not checked.) **No message body goes in it.** Only
+  spanreed** `send_message`. (`agy` has a `send_message` tool of its own. A plugin's tools are
+  namespaced as `<plugin>_<server>/<tool>`, here `spanreed-agy_spanreed/send_message`, so the
+  names do not collide; measured, Test 16.) **No message body goes in it.** Only
   this path counts mail as delivered, because only its output is handed to `agy` for that model
   call. It uses documented hook behaviour only.
 - **The ring only wakes.** The waker's `SendAgentMessage` exists to start a turn in an idle
@@ -1022,9 +1023,10 @@ one:
   hidden model may act on it, for example by calling `recv_messages`, until its turn ends. The
   window is the time between one lock-table read and one POST.
 - **Nothing recorded yet** (`conversation_id` is `null`, on a fresh launch): adopted if `agy`
-  holds the event's conversation lock, otherwise ignored. Whether that lock is taken before
-  the first SessionStart and PreInvocation fire is not measured (item 5). If it is not, the
-  first turn gets no notice: the mail waits under `no_conversation` and the next event adopts.
+  holds the event's conversation lock, otherwise ignored. The lock is already held when the
+  first SessionStart and PreInvocation fire, on a fresh launch and after `/clear` (measured,
+  Test 16). Were it not, the first turn would get no notice: the mail would wait under
+  `no_conversation` and the next event would adopt.
 - **Different, and `agy` holds that conversation's presence lock but not the recorded one's:**
   this is the conversation the screen now shows, after `/clear` or `/resume`. Measured for
   `/clear` and for `--conversation` at launch: the open conversation's lock is held, and `/clear`
@@ -1040,11 +1042,12 @@ one:
 The waker rings only the recorded conversation, after the presence-lock check described under
 "Which conversation".
 
-A rolled-back notice may still reach the model. The hooks document says a `systemMessage`
-"persists in the conversation trajectory across turns", which suggests a cancelled call's
-notice is kept, but this was not measured. If so, the re-announcement is a duplicate. That is
-accepted: shown twice beats lost. Stop's `terminationReason` values are documented. Whether Stop
-fires on a cancelled turn, and whether a failed call ends in Stop with `ERROR`, was not measured.
+A rolled-back notice may still reach the model. A call cancelled with Esc keeps its injected
+`systemMessage` in the trajectory (measured, Test 16; the hooks document says a `systemMessage`
+"persists in the conversation trajectory across turns"), so the re-announcement is a
+duplicate. That is accepted: shown twice beats lost. Stop's `terminationReason` values are
+documented. Esc during a model call fires no Stop (measured). Whether Ctrl-C does, and whether a
+failed call ends in Stop with `ERROR`, was not measured.
 A missed Stop is caught by the next turn's `invocationNum` 0, whose rollback step 4 writes at
 once, except in the residual stated under invariant 1. Mail is never lost, only delayed
 until that turn: the waker treats pending lines as undelivered, so an idle conversation with a
@@ -1407,16 +1410,14 @@ kept here, with the answer, so the list's numbering stays stable.
    turn (the keys are `conversationId`, `rootConversationId`, `invocationNum`,
    `initialNumSteps`, `executionNum`, `continuationActive`, `cwd`, `modelName`,
    `lastUserInput`, `transcriptPath`, `artifactDirectoryPath`, `workspacePaths`,
-   `hookEventName`, and Stop's `terminationReason`, `error`, `fullyIdle`). Still open: Ctrl-C,
-   and the rest of this item. **A cancelled turn, a failed model call, and a retried one.** Does `agy` retry a failed call
-   (a 429, say) as a new invocation with a higher `invocationNum`? If it does, that number
-   would commit a notice whose call failed, unless the retry carries the same injected step. Does Stop fire on Esc or Ctrl-C, and with
-   which `terminationReason`? Does a quota error, a 429 or a server error end in Stop with
-   `ERROR`? Is a cancelled call's injected `systemMessage` kept in the trajectory, so that a
-   later call carries it? Does any hook input field identify the turn, so that a notice could be
-   tied to it directly instead of by the `invocationNum` 0 boundary (invariant 1)? The test:
-   cancel a turn right after PreInvocation, or force a model error, then check whether the next
-   call contains the notice; and log every hook's full input, values included, across two turns.
+   `hookEventName`, and Stop's `terminationReason`, `error`, `fullyIdle`). **Still open: a
+   failed model call, a retried one, and Ctrl-C.** Does `agy` retry a failed call (a 429, say)
+   as a new invocation with a higher `invocationNum`? If it does, that number would commit a
+   notice whose call failed, unless the retry carries the same injected step. Does a quota
+   error, a 429 or a server error end in Stop with `ERROR`? Does Stop fire on Ctrl-C, and with
+   which `terminationReason`? The test: force a model error, or press Ctrl-C right after
+   PreInvocation, then check whether Stop fired and whether the next call contains the
+   notice.
 5. *Partly measured:* on a fresh launch, and after `/clear`, the conversation's presence lock
    was already held (per `/proc/locks`) at its first SessionStart and PreInvocation. Still open:
    subagents. **Hooks for other conversations in the same process, and lock timing.** Do subagent calls
