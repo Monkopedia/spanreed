@@ -858,8 +858,10 @@ change to any rule below must keep all three.
    (b) the next turn's `invocationNum` 0 hook makes no write at all, because its lock wait
    passes 2 s or it is killed before its first write;
    (c) `agy` dropped the cancelled call's `systemMessage`, so the model never saw it.
-   Then that turn's `invocationNum` 1 commits it. (a) and (c) are item 4 of "Not verified yet",
-   which also asks whether any hook field identifies the turn. (b) needs another writer to hold the lock for 2 s. The waker
+   Then that turn's `invocationNum` 1 commits it. For Esc, Test 16 settled (a) and (c): no Stop
+   fires, so (a) happens, but the cancelled call's `systemMessage` is kept, so (c) does not, and
+   the residual cannot complete. No hook field identifies the turn (item 4 of "Not verified
+   yet", which keeps Ctrl-C and a failed call open). (b) needs another writer to hold the lock for 2 s. The waker
    never holds it across an HTTP call, a lock-table or port lookup, or an inbox read (see "When the waker
    rings"), so only a stopped or stuck hook does. The loss is the announcement only: the mail stays in the inbox,
    and `recv_messages` returns it.
