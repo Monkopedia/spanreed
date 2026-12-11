@@ -172,7 +172,9 @@ def prepare(
         # Read before the row is written: mail from before the launch is not
         # replayed, and mail landing between the row write and the waker's first
         # read is past the marker (architecture.md, step 5).
-        announced_through=last_msg_id(store.inbox_path(agent_id)),
+        announced_through=(start := last_msg_id(store.inbox_path(agent_id))),
+        # Pre-launch mail was never announced, so it is never re-announced (G19).
+        reannounce_checked=start,
     )
     try:
         store.agy.write_token(pid, token)

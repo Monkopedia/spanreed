@@ -89,6 +89,10 @@ class Bus:
     def start(self, conv: str = CONV) -> str:
         return self.run("session-start", conversationId=conv)
 
+    def read_all(self) -> None:
+        """What the session's MCP server records when recv_messages returns the inbox."""
+        self.dir.write_read_marker(SESSION_PID, f"msg-{self.n:04d}")
+
     def fast(self) -> str:
         path = self.dir.fast_path(SESSION_PID)
         return path.read_text() if path.exists() else ""
@@ -178,6 +182,7 @@ class TestDelivery:
         bus.start()
         last = bus.mail()
         bus.pre(0)
+        bus.read_all()  # the model fetched it, as it usually does before the next call
         assert bus.pre(1) == "{}"
         rec = bus.record
         assert rec.announced_through == last and rec.notice_pending is None
@@ -205,6 +210,7 @@ class TestDelivery:
         bus.start()
         m = bus.mail()
         bus.pre(0)
+        bus.read_all()
         bus.pre(3)  # commits
         m2 = bus.mail()
         bus.pre(4)  # pending m2 at 4
@@ -234,6 +240,7 @@ class TestDelivery:
         bus.start()
         bus.mail()
         bus.pre(0)
+        bus.read_all()
         bus.pre(1)
         before = bus.dir.record_path(SESSION_PID).stat().st_mtime_ns
         assert bus.pre(2) == "{}"
@@ -325,6 +332,87 @@ class TestDeadline:
         assert bus.record.notice_pending is None
 
 
+class TestReannounce:
+    """G19 (#171): mail announced but never fetched is shown again, once, at the
+    first call of the next turn. It never rings, and the marker keeps one writer."""
+
+    def _skipped_mid_turn(self, bus: Bus) -> str:
+        bus.start()
+        m = bus.mail()
+        bus.pre(0)
+        bus.pre(1)  # committed; the model never called recv_messages
+        return m
+
+    def test_unread_mail_is_reannounced_once_at_the_next_turn(self, bus: Bus) -> None:
+        m = self._skipped_mid_turn(bus)
+        assert bus.fast() == "", "the shim must not skip while the check is due"
+        bus.stop("NO_TOOL_CALL")
+        text = notice(bus.pre(0))
+        assert text.startswith(f"spanreed: reminder, {m}") and f"{m} from" in text
+        rec = bus.record
+        assert rec.reannounce_checked == m and rec.announced_through == m
+        assert rec.notice_pending is not None and rec.notice_pending.through == m
+        bus.stop("NO_TOOL_CALL")  # commits the re-announcement; still unread
+        assert bus.pre(0) == "{}", "once only: the turn after shows nothing"
+        st = bus.inbox.stat()
+        assert bus.fast() == f"{st.st_size} {st.st_ino} {bus.inbox}\n"
+
+    def test_only_the_first_call_of_a_turn_reannounces(self, bus: Bus) -> None:
+        self._skipped_mid_turn(bus)
+        assert bus.pre(2) == "{}"
+        assert bus.record.reannounce_checked is None
+
+    def test_reannouncement_lists_new_mail_too(self, bus: Bus) -> None:
+        m = self._skipped_mid_turn(bus)
+        bus.stop("NO_TOOL_CALL")
+        m2 = bus.mail()
+        text = notice(bus.pre(0))
+        assert f"{m} from" in text and f"{m2} from" in text
+        assert bus.record.notice_pending is not None
+        assert bus.record.notice_pending.through == m2
+
+    def test_mail_read_before_the_commit_is_not_reannounced(self, bus: Bus) -> None:
+        bus.start()
+        m = bus.mail()
+        bus.pre(0)
+        bus.read_all()
+        bus.pre(1)
+        assert bus.record.reannounce_checked == m
+        bus.stop("NO_TOOL_CALL")
+        assert bus.pre(0) == "{}"
+
+    def test_mail_read_later_in_the_turn_is_found_read(self, bus: Bus) -> None:
+        m = self._skipped_mid_turn(bus)
+        bus.read_all()
+        assert bus.pre(2) == "{}"
+        assert bus.record.reannounce_checked == m
+        assert bus.fast() != "", "the fast path is back once the check is done"
+
+    def test_read_since_by_the_next_turn_is_not_reannounced(self, bus: Bus) -> None:
+        m = self._skipped_mid_turn(bus)
+        bus.stop("NO_TOOL_CALL")
+        bus.read_all()
+        assert bus.pre(0) == "{}"
+        assert bus.record.reannounce_checked == m
+
+    def test_a_late_hook_records_nothing_so_the_next_turn_tries_again(self, bus: Bus) -> None:
+        m = self._skipped_mid_turn(bus)
+        bus.stop("NO_TOOL_CALL")
+        assert bus.pre(0, clock=Clock(age_at_start=3.5)) == "{}"
+        assert bus.record.reannounce_checked is None
+        assert notice(bus.pre(0)).startswith(f"spanreed: reminder, {m}")
+
+    def test_pre_launch_mail_is_never_reannounced(self, bus: Bus) -> None:
+        old = bus.mail()
+        bus.put(
+            make_record(SESSION_PID, agent_id=AGENT).model_copy(
+                update={"announced_through": old, "reannounce_checked": old}
+            )
+        )
+        bus.start()
+        assert bus.pre(0) == "{}"
+
+
 class TestConversationRule:
     def test_a_conversation_agy_no_longer_holds_is_ignored(self, bus: Bus) -> None:
         bus.start()
@@ -374,6 +462,7 @@ class TestConversationRule:
         bus.start()
         bus.mail()
         bus.pre(0)
+        bus.read_all()
         bus.pre(1)  # commits; .fast is written
         assert bus.fast() != ""
         bus.held = {OTHER}  # /clear
@@ -505,6 +594,7 @@ class TestShim:
         bus.start()
         bus.mail()
         bus.pre(0)
+        bus.read_all()
         bus.pre(1)
         env = {
             "SPANREED_STATE_ROOT": str(bus.root),

@@ -27,6 +27,7 @@ agy/<pid>.json          one record per `spanreed agy` session (#140; built, with
 agy/<pid>.token         that session's CSRF token; deleted when agy exits
 agy/<pid>.lock          that session's flock; every write to its record is made under it
 agy/<pid>.fast          "<offset> <inode> <inbox path>" from the record's inbox_size_seen, for the shim; empty while a notice is pending
+agy/<pid>.read          the last msg_id recv_messages returned to that session's own agent; written only by its MCP server (G19)
 agy/<pid>.log           that session's waker log. Never the token.
 ```
 
@@ -285,6 +286,7 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   "conversation_seen_at": "2026-12-10T19:58:03Z",
   "conversation_seen_by": "SessionStart",
   "announced_through": "<msg_id or null>",
+  "reannounce_checked": "<msg_id or null>",
   "notice_pending": {"through": "<msg_id>", "invocation_num": 3,
                      "conversation_id": "b9433e85-5a8e-420a-9036-db1f736bf839"},
   "inbox_size_seen": {"offset": 48213, "inode": 1835121},
@@ -305,7 +307,7 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   `waker_pid_start` are written and compared in one form per platform: `/proc/<pid>/stat` field
   22 on Linux, `kinfo_proc.p_starttime` from `sysctl` on macOS. The registry row's own
   `pid_start` stays under the bus-wide rule ("Liveness", `null` on macOS).
-  The waker deletes the record, the token, the lock and `.fast` when `agy` has exited. A stale set
+  The waker deletes the record, the token, the lock, `.fast` and `.read` when `agy` has exited. A stale set
   left by a crash is deleted by the next `spanreed agy` or `spanreed list` (built). The log is kept.
 - `lock_table` is `available` or `unavailable: <reason>`, set by the waker at launch from its
   lock-reader self-test, in the same write that sets `wake` to `off` when unavailable. Only
@@ -321,6 +323,17 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   registry row, so pre-launch mail is not replayed and nothing that arrives before the waker's
   first read is missed. `null` means the inbox was empty at launch, so every line is new. A
   `msg_id` no longer in the inbox also means every line is new.
+- `reannounce_checked` is the `announced_through` value whose unread check is done (G19,
+  owner decision #171). The check asks whether the session's own agent has fetched that mail:
+  `agy/<pid>.read`, which only the session's MCP server writes, holds the last `msg_id`
+  `recv_messages` returned to that agent (in an `agy` session, under the G12 parent rule, for
+  its own `agent_id` only). It is done once that marker is at or past `announced_through`, or
+  when the first PreInvocation (`invocationNum` 0) of a turn finds it still behind and shows
+  the unread lines again, once, as a reminder notice that is otherwise an ordinary notice:
+  pending, then committed or rolled back. Only the hooks write it. The launcher sets it to the
+  same value as `announced_through`, so pre-launch mail is never re-announced. While
+  `announced_through` differs from it, `.fast` is not written, so every event takes the Python
+  path. Nothing rings for it.
 - `notice_pending` is the notice the PreInvocation hook last injected and has not yet seen run:
   its last line (`through`), its call's `invocation_num`, and the `conversation_id` it went to.
   The hook records it only after it has printed and flushed the notice, and only while its 3 s
@@ -339,15 +352,16 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
   point, taken from that read and never from a later `stat`, and the inbox's inode at the time.
   It is written only in that same record write. A rollback sets it to `null`, and so does the
   launcher. The Python hook exits early only when `notice_pending` is `null`, `inbox_size_seen`
-  is not `null`, and the inbox's current size and inode equal it.
+  is not `null`, `reannounce_checked` equals `announced_through`, and the inbox's current size
+  and inode equal it.
 - `.fast` holds `<offset> <inode> <inbox path>` and a newline for the shim. The first two
   fields are in the format `stat -c '%s %i'` (Linux) and `stat -f '%z %i'` (macOS) both print.
   The path is the session's inbox, absolute and last, so it may contain spaces; it is there
   because the shim has no other way to know which inbox to `stat` (owner, #140 comment
   7604317260). It is written atomically (temporary file, then rename). Before
   any record write that sets `notice_pending` or sets `inbox_size_seen` to `null`, `.fast` is
-  emptied. It is written only after a record write that leaves `notice_pending` `null` and
-  `inbox_size_seen` set. A crash between those two writes leaves an older, smaller value, which
+  emptied. It is written only after a record write that leaves `notice_pending` `null`,
+  `inbox_size_seen` set, and `reannounce_checked` equal to `announced_through`. A crash between those two writes leaves an older, smaller value, which
   an append-only file never matches again. The shim skips only when it matches
   (`architecture.md`, "Invariants", 3).
 - `rings_undelivered` counts rings sent since the count last went back to 0, whatever they
@@ -380,7 +394,7 @@ it.
 **Hooks** (built, #140 stage 2). The plugin's `hooks.json` runs `exec spanreed agy-hook session-start|stop` and, for
 PreInvocation, `exec ./pre-invocation.sh`, a POSIX `sh` shim that reads `agy/<pid>.fast` and either prints `{}` or `exec`s
 `spanreed agy-hook pre-invocation` (G16). Each command starts with `exec`, so the hook's parent is `agy` whatever `/bin/sh` is. Each reads `agy`'s hook JSON on stdin and writes `{}` or
-`{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}` to stdout. The notice text, and the waker's doorbell, end with "If you don't already know how to handle inbound bus messages, read the policy at `<state_root>/disposition-policy.md`, then act on it.", with the state root spelled out. A SessionStart
+`{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}` to stdout. The notice text, and the waker's doorbell, end with "If you don't already know how to handle inbound bus messages, read the policy at `<state_root>/disposition-policy.md`, then act on it.", with the state root spelled out. A re-announcement (G19, #171) is the same notice for the lines past the session's read marker, starting "spanreed: reminder, <announced_through> and the mail before it were announced earlier but not yet read with recv_messages." A SessionStart
 that finds no session writes `{"injectSteps": [{"errorMessage": {"userMessage": "..."}}]}`
 instead, a line for the person that the model does not read. `agy` parses that
 output strictly (protojson), so no other key may appear.
@@ -394,7 +408,7 @@ Implemented in `src/spanreed/mcp_server.py` via the `mcp` SDK's `MCPServer` (`mc
 - `list_agents(include_stale=false) -> [Agent, ...]` — Agent records include `focus` and `status` fields. Shows only what **this** host knows: a peer's agents appear as `<id>@<host>` and only after that peer's bridge has synced. An agent missing from this list is not evidence it has stopped — see `list_peers`.
 - `list_peers() -> [PeerLink, ...]` — every cross-host bridge this bus has, attached or not, with when each last synced its registry. Read alongside `list_agents`: the two together distinguish "that agent is gone" from "this host has never been told about that host's agents", which `list_agents` alone cannot.
 - `send_message(from_agent, to_agent, body, in_reply_to?) -> Message + {delivered_to_live_session, delivery}` — `to_agent` is **validated against the registry** (see "Recipient resolution" below). The result carries two extra keys beyond the `Message`: `delivered_to_live_session` (bool) and `delivery` (a full sentence explaining it). Returning without an error means *appended*, not *read*.
-- `recv_messages(agent_id, since_msg_id?) -> [Message, ...]`
+- `recv_messages(agent_id, since_msg_id?) -> [Message, ...]` — in an `agy` session's own MCP server, reading its own agent's inbox, a non-empty result also writes `agy/<pid>.read` (the last `msg_id` returned; see "`agy/<pid>.json`"). A failed write does not fail the read.
 - `wait_for_reply(agent_id, in_reply_to, timeout_s) -> Message | null` — blocks up to `timeout_s`. Considers **all** messages in the inbox, not only ones arriving after the call: a matching reply already present is returned immediately. Deliberate — skipping pre-existing matches lost any reply that landed between the caller's `send_message` and this call. Callers therefore need no `recv_messages` first.
 - `set_focus(focus) -> Agent | null` — set/clear the calling session's focus (uses derived identity); `null` if not registered. Empty string clears.
 - `set_status(status) -> Agent | null` — set the calling session's status (one of `idle | working | needs_input | blocked`); `null` if not registered. Pull-only (does not notify). Always functional regardless of the `status_tracking` flag.

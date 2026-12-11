@@ -35,6 +35,7 @@ from spanreed.agy_record import (
     AgyDir,
     AgyRecord,
     InboxLine,
+    InboxRead,
     LockTimeout,
     NoticePending,
     read_past,
@@ -322,8 +323,21 @@ def _write(ctx: Context, record: AgyRecord, *, empty_fast_first: bool) -> None:
     ctx.session.agy_dir.write(record)
 
 
+def reannounce_may_be_due(record: AgyRecord) -> bool:
+    """Announced mail whose unread check (G19) has not been done yet. Until it is,
+    every event takes the Python path: the shim cannot see the read marker."""
+    return (
+        record.announced_through is not None
+        and record.reannounce_checked != record.announced_through
+    )
+
+
 def _after_write_fast(ctx: Context, record: AgyRecord) -> None:
-    if record.notice_pending is None and record.inbox_size_seen is not None:
+    if (
+        record.notice_pending is None
+        and record.inbox_size_seen is not None
+        and not reannounce_may_be_due(record)
+    ):
         ctx.session.agy_dir.write_fast(ctx.session.pid, record.inbox_size_seen, ctx.session.inbox)
 
 
@@ -365,10 +379,20 @@ def pre_invocation(ctx: Context, event: Event) -> str:
                 return EMPTY
             _settle_and_write(ctx, record, event, adopted)
 
+            # G19: at a turn's first call, mail announced earlier but never fetched
+            # is shown once more (architecture.md, "Re-announcing unread mail").
+            unread = _unread_announced(ctx, record, event)
+            if unread is not None:
+                return _announce(ctx, record, event, unread, reannounce=True)
+
             # Invariant 3: skip only when nothing is pending and the inbox has not
             # grown since the read that brought the marker to inbox_size_seen.
             seen = record.inbox_size_seen
-            if record.notice_pending is None and seen is not None:
+            if (
+                record.notice_pending is None
+                and seen is not None
+                and not reannounce_may_be_due(record)
+            ):
                 try:
                     st = os.stat(s.inbox)
                     if (st.st_size, st.st_ino) == (seen.offset, seen.inode):
@@ -382,35 +406,87 @@ def pre_invocation(ctx: Context, event: Event) -> str:
                 record.inbox_size_seen = read.seen
                 if record.notice_pending is None:
                     record.rings_undelivered = 0
+                    _mark_checked_if_read(ctx, record)
                 _write(ctx, record, empty_fast_first=read.seen is None)
                 _after_write_fast(ctx, record)
                 return EMPTY
-            # Step 6.
-            if ctx.clock.passed():
-                return EMPTY
-            # Step 7.
-            text = notice_text(
-                record.agent_id, read.lines, record.announced_through, s.agy_dir.path.parent
-            )
-            if not read.marker_found:
-                text += (
-                    f"\n(The last message announced, {record.announced_through}, is no "
-                    f"longer in the inbox, which was rewritten; every line is listed as new.)"
-                )
-            ctx.output.emit(inject(text))
-            # Step 8.
-            if ctx.clock.passed():
-                return ""
-            record.notice_pending = NoticePending(
-                through=read.lines[-1].msg_id,
-                invocation_num=event.invocation_num or 0,
-                conversation_id=event.conversation_id,
-            )
-            record.inbox_size_seen = read.seen
-            _write(ctx, record, empty_fast_first=True)
-            return ""
+            return _announce(ctx, record, event, read, reannounce=False)
     except LockTimeout:
         return EMPTY
+
+
+def _unread_announced(ctx: Context, record: AgyRecord, event: Event) -> InboxRead | None:
+    """At ``invocationNum`` 0, the lines past the session's read marker if they still
+    include ``announced_through``: mail the model was told about and never fetched.
+    Otherwise ``None``, and when the check could answer, it is marked done so it is
+    made once per announced marker (G19). Never rings: only the hooks call this."""
+    if not (
+        event.name == "PreInvocation"
+        and event.invocation_num == 0
+        and record.notice_pending is None
+        and reannounce_may_be_due(record)
+    ):
+        return None
+    s = ctx.session
+    read = read_past(s.inbox, s.agy_dir.read_read_marker(s.pid))
+    if any(line.msg_id == record.announced_through for line in read.lines):
+        return read
+    # Read since, or the announced line is gone from a rewritten inbox: done.
+    record.reannounce_checked = record.announced_through
+    _write(ctx, record, empty_fast_first=False)
+    return None
+
+
+def _mark_checked_if_read(ctx: Context, record: AgyRecord) -> None:
+    """If the announced mail has been fetched already, its unread check is done, so
+    ``.fast`` can be written again. Usually true by the call after the notice."""
+    if not reannounce_may_be_due(record):
+        return
+    s = ctx.session
+    read = read_past(s.inbox, s.agy_dir.read_read_marker(s.pid))
+    if not any(line.msg_id == record.announced_through for line in read.lines):
+        record.reannounce_checked = record.announced_through
+
+
+def _announce(
+    ctx: Context, record: AgyRecord, event: Event, read: InboxRead, *, reannounce: bool
+) -> str:
+    """Steps 6 to 8 for the lines in ``read``. A re-announcement lists the unread
+    lines from the read marker on, and records its check as done in step 8's
+    write, so a turn whose notice is recorded never shows it again."""
+    s = ctx.session
+    # Step 6.
+    if ctx.clock.passed():
+        return EMPTY
+    # Step 7.
+    since = record.announced_through
+    if reannounce:
+        since = s.agy_dir.read_read_marker(s.pid) if read.marker_found else None
+    text = notice_text(record.agent_id, read.lines, since, s.agy_dir.path.parent)
+    if reannounce:
+        text = (
+            f"spanreed: reminder, {record.announced_through} and the mail before it were "
+            "announced earlier but not yet read with recv_messages.\n" + text
+        )
+    elif not read.marker_found:
+        text += (
+            f"\n(The last message announced, {record.announced_through}, is no "
+            f"longer in the inbox, which was rewritten; every line is listed as new.)"
+        )
+    ctx.output.emit(inject(text))
+    # Step 8.
+    if ctx.clock.passed():
+        return ""
+    if reannounce:
+        record.reannounce_checked = record.announced_through
+    record.notice_pending = NoticePending(
+        through=read.lines[-1].msg_id,
+        invocation_num=event.invocation_num or 0,
+        conversation_id=event.conversation_id,
+    )
+    record.inbox_size_seen = read.seen
+    _write(ctx, record, empty_fast_first=True)
+    return ""
 
 
 def stop(ctx: Context, event: Event) -> str:

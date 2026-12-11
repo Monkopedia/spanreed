@@ -893,6 +893,11 @@ change to any rule below must keep all three.
      way, or a subagent's turn if subagents fire hooks under their own id, could then commit a
      notice. A hook's own failed lock read does not trigger this; that event is ignored.
    - **Every other event rolls the notice back or is ignored**, and neither moves the marker.
+   - **A re-announcement (G19) is an ordinary notice.** It is injected, recorded pending and
+     committed or rolled back by exactly the rules above, so it moves the marker only as any
+     notice does. The read marker (`agy/<pid>.read`) is written only by the session's MCP server,
+     and `reannounce_checked` only by the hooks; neither ever moves `announced_through`, so the
+     marker still has one writer.
    - **A settlement is written before anything else can fail.** Step 4 writes the rollback or
      commit to the record at once, under the lock, whatever the deadline says. So a hook that
      later misses its deadline, or is killed after step 4, cannot leave a rolled-back notice on
@@ -972,6 +977,11 @@ change to any rule below must keep all three.
    - **The conversation check holds the ring** only under `held` (the lock not held, or the
      wrong number of locks), which is not live.
    - **A broken hook** never commits, so its rings run out.
+   - **A re-announcement adds no ring and no loop** (G19). The waker's ring rule counts only
+     lines past `announced_through`, and announced mail is not past it, read or not. The hooks
+     show a reminder at most once per committed marker: `reannounce_checked` is set in the same
+     write that records the reminder, and a reminder never recorded is retried only at the next
+     turn's first call, which something other than the reminder must start.
    - The other states in which mail waits are not `on` either: `starting`, `no_conversation`,
      `held`, `blind`, `stalled`, `off` and `waker_dead`. A wake value a reader does not know
      counts as not live (protocol.md).
@@ -982,7 +992,8 @@ change to any rule below must keep all three.
    `stalled`, which is not live (G18; "How wake is chosen").
 3. **The shim never skips an event that the Python hook would deliver on.**
    - **The Python hook skips only** when `notice_pending` is `null`, `inbox_size_seen` is not
-     `null`, and the inbox file's size and inode equal it. `inbox_size_seen` is the byte offset
+     `null`, `reannounce_checked` equals `announced_through` (no G19 check is due), and the
+     inbox file's size and inode equal it. `inbox_size_seen` is the byte offset
      just past the last complete line that the hook **read**, taken from that read itself and
      never from a later `stat`, together with the file's inode. It is written only in the record
      write that brings the marker, pending or committed, to that offset. Inboxes are
@@ -990,7 +1001,9 @@ change to any rule below must keep all three.
    - **`.fast`**, while `notice_pending` is `null`, holds that same size and inode, an older
      value, or nothing. It is emptied before any record write that sets a pending notice or
      sets `inbox_size_seen` to `null`. It is written only after a record write that leaves
-     `notice_pending` `null` and `inbox_size_seen` set.
+     `notice_pending` `null`, `inbox_size_seen` set and no G19 check due. A check falls due
+     only in a write that commits a notice, which `.fast` was already emptied for when that
+     notice was recorded pending, so the shim never skips while a reminder may be owed.
      - **An older value** is left when a crash falls between a record write that raised
        `inbox_size_seen` and the `.fast` write. It is smaller than the file, which cannot shrink
        back to it, so it never matches. A recreated file has a new inode.
@@ -1117,7 +1130,8 @@ until that turn: the waker treats pending lines as undelivered, so an idle conve
 stuck pending notice is rung, and the turn that ring starts settles it.
 
 **Every state is in the record, and each field has one owner.** The hooks (PreInvocation and
-Stop) own `announced_through`, `notice_pending`, `inbox_size_seen` and `.fast`. The waker owns
+Stop) own `announced_through`, `notice_pending`, `inbox_size_seen`, `reannounce_checked` and
+`.fast`. The session's MCP server owns `agy/<pid>.read` (G19), which the hooks only read. The waker owns
 `last_ring_at` and `rings_undelivered`, with one exception: `rings_undelivered` goes back to 0
 when a hook commits, and also, by whichever writer sees it, whenever nothing is past the marker
 and nothing is pending. Every change is a read-modify-write of the whole record under `agy/<pid>.lock`, so a
@@ -1127,6 +1141,33 @@ is not replayed (the same as a Claude session's `tail -n 0`), and mail that land
 row write and the waker's first read is not missed. `null` means the inbox was empty at launch,
 so every line is new. If the marker's `msg_id` is no longer in the inbox (the file was
 rewritten), every line is treated as new and the note says so.
+
+**Re-announcing unread mail (G19, owner decision [#171](https://github.com/Monkopedia/spanreed/issues/171)).**
+A committed notice means the model saw the mail's ids, not that it fetched the mail. Live runs
+saw Gemini 3.6 Flash pass over a mid-turn notice and end the turn (findings.md, Tests 20 and
+21). So the hooks check, once per committed marker, whether the agent has read it:
+
+- **What "read" means.** In an `agy` session, the session's own MCP server writes
+  `agy/<pid>.read` whenever `recv_messages` returns messages for the session's own agent: the
+  last `msg_id` returned. It is the only writer, the hooks only read it, and it never touches the
+  record. A failed write costs at most one extra reminder.
+- **When.** While `announced_through` differs from `reannounce_checked`, the check is due. Any
+  PreInvocation with nothing new to announce marks it done if the read marker is at or past
+  `announced_through` (usually by the call right after the notice, since the model fetches in
+  between). If it is still behind at the **first call of the next turn** (`invocationNum` 0), that
+  call's notice lists every line past the read marker, with a reminder line, and its record write
+  (step 8) marks the check done. That notice is otherwise ordinary: pending, then committed or
+  rolled back.
+- **Once.** The check is done in step 8's write, so a later turn never shows it again, whether
+  the reminder is committed, rolled back or read. Only a reminder that was never recorded (a late
+  hook, step 6 or 8) is tried again at the next turn. New mail moves `announced_through`, which
+  starts a new check for that mail.
+- **Never a ring.** The waker rings only for lines past `announced_through`. Announced but
+  unread mail is not past it, so the reminder waits for the next turn the person or other mail
+  starts.
+- **The cost.** While the check is due, `.fast` is not written, so each remaining call of that
+  turn runs the Python hook (about 0.1 s, G16) instead of the shim. It ends at the next turn's
+  first call at the latest.
 
 **When the waker rings.** Every 2 s it reads `runState` (see "Status") and the inbox. It rings
 when all of these hold: there are lines past `announced_through` (pending lines included), the

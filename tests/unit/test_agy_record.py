@@ -112,8 +112,10 @@ def test_prune_deletes_only_definitely_exited_sessions(tmp_path: Path) -> None:
         d.write_token(rec.pid, "t")
     d.log_path(dead.pid).write_text("log line\n")
     d.fast_path(dead.pid).write_text("1 2")
+    d.write_read_marker(dead.pid, "msg-1")
 
     assert d.prune_stale() == [dead.pid]
+    assert not d.read_marker_path(dead.pid).exists()
     assert not d.record_path(dead.pid).exists()
     assert not d.token_path(dead.pid).exists()
     assert not d.lock_path(dead.pid).exists()

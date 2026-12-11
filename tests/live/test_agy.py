@@ -79,6 +79,15 @@ class RecordWatch:
             if record is not None and (not self.seen or self.seen[-1] != record):
                 self.seen.append(record)
 
+    def read_marker(self) -> str | None:
+        """How far the session's MCP server says its agent has read (G19)."""
+        for path in self.root.glob("*.read"):
+            try:
+                return path.read_text().strip() or None
+            except OSError:
+                return None
+        return None
+
     def log(self) -> str:
         return "".join(p.read_text(errors="replace") for p in self.root.glob("*.log"))
 
@@ -215,28 +224,49 @@ def test_mail_is_delivered_mid_turn_and_after_the_last_call(
         "the turn to start", lambda: (session.current() or {}).get("conversation_id"), 60, 0.5
     )
     harness.time.sleep(10)
-    word = harness.token()
-    msg_id = bus.send(AGENT, f"Live test: please reply to this message with exactly {word}.")
-    bus.reply_to(msg_id, 180, containing=word)
-    harness.wait_for(f"{msg_id} to be committed", lambda: committed(session, msg_id), 60)
+    word1 = harness.token()
+    m1 = bus.send(AGENT, f"Live test: please reply to this message with exactly {word1}.")
+    harness.wait_for(f"{m1} to be committed", lambda: committed(session, m1), 180)
     pending = [r["notice_pending"] for r in session.seen if r.get("notice_pending")]
-    mid = [p for p in pending if p["through"] == msg_id]
-    assert mid, f"no pending notice for {msg_id} was ever recorded: {pending}"
+    mid = [p for p in pending if p["through"] == m1]
+    assert mid, f"no pending notice for {m1} was ever recorded: {pending}"
     assert mid[0]["invocation_num"] > 0, (
         f"the notice was first announced at invocation {mid[0]['invocation_num']}, not by a "
         "later call of the turn that was running when it arrived"
     )
-
-    # G3 (b), after the last call: the session is idle, so only the waker can start a turn.
     harness.wait_for(
         "the session to go idle",
         lambda: (session.current() or {}).get("running_since") is None,
         120,
     )
-    word = harness.token()
-    msg_id = bus.send(AGENT, f"Live test: please reply to this message with exactly {word}.")
-    bus.reply_to(msg_id, 180, containing=word)
-    harness.wait_for(f"{msg_id} to be committed", lambda: committed(session, msg_id), 60)
-    assert f"through {msg_id}" in session.log(), "the waker should have rung for it"
+    # Which path delivers m1: the mid-turn notice, if the model fetched it in that
+    # turn; otherwise the re-announcement at the next turn's first call (G19, #171),
+    # which the turn below starts.
+    read_mid_turn = session.read_marker() == m1
+    if read_mid_turn:
+        bus.reply_to(m1, 60, containing=word1)
+
+    # G3 (b), after the last call: the session is idle, so only the waker can start a turn.
+    word2 = harness.token()
+    m2 = bus.send(AGENT, f"Live test: please reply to this message with exactly {word2}.")
+    bus.reply_to(m2, 180, containing=word2)
+    harness.wait_for(f"{m2} to be committed", lambda: committed(session, m2), 60)
+    assert f"through {m2}" in session.log(), "the waker should have rung for it"
     assert (session.current() or {}).get("rings_undelivered") == 0
+
+    if read_mid_turn:
+        path = "the mid-turn notice"
+    else:
+        bus.reply_to(m1, 60, containing=word1)
+        checked = [r for r in session.seen if r.get("reannounce_checked") == m1]
+        assert checked, f"{m1} was answered unread mid-turn but never re-announced"
+        first_calls = [p for p in pending_notices(session) if p["invocation_num"] == 0]
+        assert first_calls, "the re-announcement should be at a turn's first call"
+        path = "the next turn's re-announcement (G19)"
+    harness.keep("agy-g3-path.txt", f"{m1} was delivered by {path}\n")
+    print(f"G3 (a): {m1} was delivered by {path}")
     harness.record_usage("agy", harness.Usage(turns=2))
+
+
+def pending_notices(watch: RecordWatch) -> list[dict[str, Any]]:
+    return [r["notice_pending"] for r in watch.seen if r.get("notice_pending")]

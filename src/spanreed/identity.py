@@ -155,6 +155,15 @@ def agy_session_identity() -> tuple[str, str] | None:
     The display name is the id without ``agent-``: ``spanreed agy --name N``
     registers ``agent-<N>`` as ``<N>``.
     """
+    session = agy_session()
+    if session is None:
+        return None
+    _pid, agent_id = session
+    return agent_id, agent_id.removeprefix("agent-")
+
+
+def agy_session() -> tuple[int, str] | None:
+    """``(agy pid, agent_id)`` under the same rule as :func:`agy_session_identity`."""
     raw = os.environ.get("SPANREED_AGY_SESSION")
     if not raw or not raw.isdecimal():
         return None
@@ -168,7 +177,7 @@ def agy_session_identity() -> tuple[str, str] | None:
     record = AgyDir(default_state_root() / "agy").read(pid)
     if record is None or record_is_stale(record):
         return None
-    return record.agent_id, record.agent_id.removeprefix("agent-")
+    return pid, record.agent_id
 
 
 def _claude_pid_agent() -> Agent | None:
