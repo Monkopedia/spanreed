@@ -565,6 +565,24 @@ acceptance test). Each entry keeps its reasoning and alternatives as the record 
   leave it unbounded and stated, as the design had before review 6289431882. The 10 minutes is
   a guess, not a measurement.
 
+- **G19. A notice the model passes over.** *Open* (raised in the review of #167). A notice is
+  committed once a model call that carried it has run, and then nothing announces that mail
+  again. If the model sees the notice and carries on without calling `recv_messages`, the mail
+  sits unread until newer mail brings a fresh notice, and the sender is never told. It happened
+  in 2 of 3 local live runs with Gemini 3.6 Flash (low) mid-turn
+  ([findings.md, Test 20](findings.md#test-20-the-agy-hooks-on-ubuntu-and-a-notice-the-model-let-pass-2026-12-10)).
+  First mitigation, made at the owner's direction: every notice and doorbell now ends with the
+  same "read the policy at `<state_root>/disposition-policy.md`, then act on it" pointer as a
+  Claude Monitor event. The options for the rest are open:
+  - **Accept it.** A notice is a delivery, like a Monitor event a Claude session ignores; what
+    the model does with it is the model's business. Simplest, and consistent with Claude.
+  - **Re-announce at the next turn.** Track whether `recv_messages` read past the announced
+    marker; if not, the first PreInvocation of the next turn announces it again. Costs a
+    read-tracking signal the MCP server would have to write.
+  - **Re-announce and ring.** As above, and the waker rings an idle conversation that still
+    holds unread announced mail, so it does not wait for the person's next prompt. Costs rings
+    that may repeat into a model that keeps ignoring them, so it needs a bound.
+
 ## Out-of-scope (for now)
 
 - Persistence across machine reboots

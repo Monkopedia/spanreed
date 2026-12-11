@@ -162,6 +162,8 @@ class TestDelivery:
         text = notice(bus.pre(0))
         assert a in text and b in text and "agent-alice" in text and "agent-bob" in text
         assert "SECRET BODY" not in text
+        policy = bus.root / "disposition-policy.md"
+        assert text.endswith(f"read the policy at {policy}, then act on it.")
         rec = bus.record
         assert rec.notice_pending == NoticePending(
             through=b, invocation_num=0, conversation_id=CONV

@@ -433,7 +433,7 @@ class Waker:
         marker: str | None = None,
     ) -> None:
         assert self.server is not None
-        doorbell = notice_text(self.agent_id, lines, since)
+        doorbell = notice_text(self.agent_id, lines, since, self.store.root)
         reply = self.server.ring(conversation, self.agent_id, doorbell)
         ok = reply.status == 200
         self.last_ring_result = (

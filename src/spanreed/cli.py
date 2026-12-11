@@ -392,7 +392,7 @@ def _cmd_recv(args: argparse.Namespace) -> int:
     return 0
 
 
-def _write_disposition_policy() -> None:
+def _write_disposition_policy(root: Path | None = None) -> None:
     """Write the disposition policy to ``<state_root>/disposition-policy.md``.
 
     The inbox Monitor's description points agents at this file, so it must exist
@@ -400,8 +400,9 @@ def _write_disposition_policy() -> None:
     ``inbox-watch`` (the Monitor command) — binding the file's existence to the
     same mechanism that references it, so it can't go missing for a live monitor
     regardless of hook ordering or a deleted file. Idempotent (constant content).
+    ``spanreed agy`` writes it too, for the pointer in every agy notice.
     """
-    root = default_state_root()
+    root = root or default_state_root()
     private_dir(root, parents=True)
     write_private_text(root / "disposition-policy.md", _DISPOSITION_POLICY)
 

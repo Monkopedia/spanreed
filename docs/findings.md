@@ -1141,3 +1141,9 @@ calling `recv_messages`, so the mail went unanswered. Once announced, nothing re
 The live test's prompt now tells the agent to read and act on mail that arrives during the
 task; with that and the `exec` fix, the test passed 3 of 3 times under Ubuntu's `dash`, about
 30 s each.
+
+**With the policy pointer instead of the hint** (every notice ending "read the policy at
+`<state_root>/disposition-policy.md`, then act on it", as a Claude Monitor event does), and the
+prompt back to the plain task, the test passed 3 of 3 times under Ubuntu's `dash`, about 30 s
+each: the model read and answered the mid-turn mail every time. Three runs are too few to call
+the skip fixed.
