@@ -168,7 +168,7 @@ checks nor the live tests run with the ability to mint a PyPI token.
 To cut a release:
 
 ```bash
-# bump BOTH versions to the new X.Y.Z
+# bump all THREE versions to the new X.Y.Z
 uv lock                      # refresh the lockfile
 make check                   # version-sync test must pass
 git commit -am "release X.Y.Z"

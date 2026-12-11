@@ -526,8 +526,9 @@ launcher, the session record and token, the identity rule (`SPANREED_AGY_SESSION
 row's `agy` field with the `waker_dead` overlay, peers' copies of it, `delivery_verdict`,
 stale-record cleanup, the plugin (`plugins/spanreed-agy/`) with its three hooks and the
 PreInvocation shim, the waker with its probe, and `--doctor`. Both acceptance tests passed
-against `agy` 1.5.28 on Linux (findings.md, Tests 16 and 17). The macOS forms are built and
-unit-tested against canned output, **not measured**. An
+against `agy` 1.5.28 on Linux (findings.md, Tests 16 and 17). The macOS forms are measured on
+GitHub's macOS runners, where both acceptance tests and every doctor check pass (Tests 21 to
+23). An
 **Antigravity session** is an interactive Antigravity CLI (`agy`) session with a person sitting in
 it, on the bus the way a Claude session is: registered, using the bus's MCP tools, and **woken when
 mail arrives while it is idle**. Claude gets that last property from the inbox Monitor, and `agy`
@@ -583,7 +584,7 @@ the spanreed plugin for agy (installed with `agy plugin install`)
 | `ANTIGRAVITY_SERVER_CSRF_TOKEN` | undocumented | measured (#140) |
 | `LanguageServerService/SendAgentMessage` | undocumented | measured (#140); prior art in the `telepathy` tool of ctoforaday/special-circumstances |
 | The HTTP port, from `/proc` (Linux) | undocumented | measured |
-| The HTTP port, from `lsof` (macOS) | undocumented | not measured |
+| The HTTP port, from `lsof` (macOS) | undocumented | measured on a macOS runner (Tests 21, 22) |
 | `presence/<conversation>.lock`, held by the process that has the conversation open | undocumented | measured |
 
 ### The launcher: `spanreed agy`
@@ -665,7 +666,7 @@ measured). One speaks HTTPS and answers plain HTTP with 400. The other is the HT
 
 On Linux the waker finds them from `/proc`: the socket inodes in `/proc/<pid>/fd`, matched
 against the `LISTEN` rows of `/proc/<pid>/net/tcp` and `tcp6`. On macOS it uses `lsof` (see
-"Linux and macOS"; not measured). It sends Heartbeat with the token to each port.
+"Linux and macOS"; measured on a macOS runner, Test 21). It sends Heartbeat with the token to each port.
 **Exactly one must answer 200.** If none does within 15 s, wake is off ("no port answered
 Heartbeat"). If more than one does, wake is off too, because it will not guess which port is the
 right one. The port goes into the session record.
@@ -678,13 +679,17 @@ it would mean overriding the user's `--log-file`.
 
 macOS is in v1 (G13, decided by the owner). Five mechanisms read `/proc` or use GNU `stat` on
 Linux. Each has a macOS form, **designed from documented macOS behaviour (`lsof`, BSD `stat`,
-`sysctl`) and not measured**: the Mac in the fleet is a work machine that cannot run anything
-before release ([the owner's follow-up on PR #147](https://github.com/Monkopedia/spanreed/pull/147#issuecomment-7603420890)). So every macOS form **fails safe**. When one cannot give an answer, the
+`sysctl`)**, because the Mac in the fleet is a work machine that cannot run anything before
+release ([the owner's follow-up on PR #147](https://github.com/Monkopedia/spanreed/pull/147#issuecomment-7603420890)).
+They were then **measured on GitHub's macOS runners** by the live suite (findings.md, Tests 21
+to 23): two of the designed forms failed there and were replaced (`lsof -b` on a named file,
+and `lsof`'s lock field for an `flock`), and every check now passes the doctor, with both
+acceptance tests passing. Every macOS form still **fails safe**. When one cannot give an answer, the
 result is wake `off` or a not-live state, with the failed check named, and never `on`. Mail is
 never lost: the hook still delivers it at the next turn. `spanreed agy --doctor` is how a
 person validates them on a Mac (below).
 
-| Check (as `--doctor` names it) | Linux (measured unless noted) | macOS (designed, not measured) | If it cannot answer |
+| Check (as `--doctor` names it) | Linux (measured unless noted) | macOS (measured on a GitHub macOS runner, Tests 21 to 23) | If it cannot answer |
 |---|---|---|---|
 | `ports` | `/proc/<pid>/fd` socket inodes against `/proc/<pid>/net/tcp`, `tcp6` | `lsof -b -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn` (3 s timeout, child killed), keeping `127.0.0.1` and `[::1]` (found `agy`'s listeners on a macOS runner, Test 21) | no port: wake `off`, "port lookup failed: <reason>" |
 | `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (measured, Test 16) | `fcntl(F_GETLK)` on the lock file, in-process: it asks whether a write lock would conflict, without taking one. Then, if it is locked, `lsof -F pfn -- <lock file>` (no `-b`; the deadline's remainder in a hook, 3 s in the doctor's self-test; child killed) for the processes that have it open. The lock is `agy`'s when `F_GETLK` says it is locked **and** `agy` is the one process with it open; locked with another process also having it open cannot be told, so it cannot answer (owner decision, [#171](https://github.com/Monkopedia/spanreed/issues/171)). **Measured on a GitHub macOS runner:** `F_GETLK` reports `agy`'s `flock` as a write lock with pid -1 (an `flock` has no owning pid), and `lsof` lists `agy` as the only opener (findings.md, Test 22). `lsof`'s own lock field is blank for an `flock`, and `lsof -b` cannot stat a named file at all (Test 21), so neither is used. The waker reads every presence lock the same way: `F_GETLK` on each, then one `lsof -F pfn -- <each locked file>` (3 s), so one process per cycle. `lsof` exits 1 when any named file is open by nobody and still lists the open ones, so exit 1 with output is an answer; only a timeout, exit 2 or more, or output that does not parse cannot answer (review on #158) | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later: a hook ignores that event; the waker sets `blind`, "presence lock unreadable", for that cycle and does not ring |
@@ -1583,9 +1588,11 @@ kept here, with the answer, so the list's numbering stays stable.
     runner (Test 21):* `-b` fails outright on a named file, and without it the lock field is
     blank for `agy`'s `flock`. The reader is now `F_GETLK` plus `lsof`'s openers (#171):
     `F_GETLK` saw `agy`'s lock as a write lock with pid -1 (Test 22). `ports`
-    (`lsof -b ... -p`), `liveness`, `hook_start` and `stat` passed the doctor there. The new
-    `lock_table` reader still needs a `macos-agy` run before the release (#171). Not covered
-    by the doctor: whether another user can read `agy`'s environment through `ps`.
+    (`lsof -b ... -p`), `liveness`, `hook_start` and `stat` passed the doctor there. *Measured
+    since (Test 23, runs 48789767259 and 48790971961):* the new `lock_table` reader passes the
+    doctor, and the waker rings an idle session through it, on a macOS runner (#171). Still
+    open: whether another user can read `agy`'s environment through `ps`, which the doctor
+    does not cover, and a run on a Mac outside CI.
 16. Any `agy` version but 1.5.28.
 
 **Acceptance tests before merge.** The owner made G3 conditional on these. The implementation
@@ -2922,8 +2929,10 @@ grants").
 
 #### Not verified yet (remote management)
 
-None of this has been run between real hosts; it is tested over in-process pipes
-only, the `--host` commands included. To measure (stage 4):
+None of this has been run between real hosts. Beyond the in-process pipe tests,
+the live suite runs the `--host` commands over a real `conjoin` and `ssh` between two
+state roots on one machine, on Linux and macOS (findings.md, Tests 19 and 23). To
+measure (stage 4):
 - **The `PATH` a remote create sees** on each end: what the serve end's ssh-launched
   environment holds on kaladin, adolin and the Mac, and whether the `PATH` recorded
   by `remote-access on` finds `claude` from there.
@@ -2939,8 +2948,9 @@ only, the `--host` commands included. To measure (stage 4):
   the moment `create --host` returns.
 - **An older peer ignoring `features` in `hello`.** Read from the code, not tested
   against an actually-older binary.
-- **macOS as the target**, where none of this, and nothing about sleepers, has been
-  run.
+- **macOS as the target** between real hosts. The live suite's simulated pair (two state
+  roots on one machine, `ssh` to a local `sshd`) passes on a macOS runner, `--host` included
+  (findings.md, Test 23).
 
 ### Adopting a running agent
 
@@ -3580,7 +3590,9 @@ assumed until measured, and the implementation PR has to measure it:
     N day(s)" warning and reports it before it starts failing wakes. That warning
     is visible on screen (Test 6), but whether a hook or a file exposes it isn't
     known yet.
-- **macOS**, where nothing here has been run. One point is not an open question:
+- **macOS** beyond the live suite. A sleeper that wakes on mail, replies, sleeps and resumes
+  passes on a GitHub macOS runner (findings.md, Test 23); nothing else here has been run on
+  macOS. One point is not an open question:
   the lock is `fcntl.flock`, the system call. macOS has it, and spanreed's registry
   lock already depends on it there. The `flock` **command-line tool** isn't on
   macOS, and nothing here uses it.
