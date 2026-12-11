@@ -13,7 +13,11 @@ try:
     data = json.loads(raw)
 except Exception:
     data = {"_raw": raw}
-log = os.environ.get("PROBE_LOG", "/tmp/agy-probe.log")
+# The log holds hook input, including the person's last prompt (lastUserInput), so it
+# is private: the default is under ~/.cache/agy-probe, mode 0700, and the file 0600.
+_default_dir = os.path.expanduser("~/.cache/agy-probe")
+log = os.environ.get("PROBE_LOG") or os.path.join(_default_dir, "probe.log")
+os.makedirs(os.path.dirname(log), mode=0o700, exist_ok=True)
 ppid = os.getppid()
 presence = os.path.expanduser("~/.gemini/antigravity-cli/presence")
 inodes = {}
@@ -69,7 +73,7 @@ elif event == "SessionStart":
         ]
     }
 rec["output"] = out
-with open(log, "a") as f:
+with os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f:
     f.write(json.dumps(rec) + "\n")
 sys.stdout.write(json.dumps(out))
 sys.stdout.flush()
