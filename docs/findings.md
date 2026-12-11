@@ -881,3 +881,53 @@ are named `spanreed-agy_spanreed/<tool>` in the TUI.
 
 Not measured: subagents' hooks and locks; Ctrl-C; a failed or retried model call; `/resume`
 inside the TUI.
+
+## Test 17: the waker and the doctor against real agy (2026-12-11)
+
+For "Antigravity sessions" (architecture.md, #140), stage 3. Setup as in Test 16: `agy` 1.5.28,
+Linux, kaladin, Gemini API key, scratch `SPANREED_STATE_ROOT`, and the plugin installed with
+`agy plugin install`. `~/.gemini` was backed up first and restored after each run. There were
+two `spanreed agy` sessions, each with three short model turns. Every point is **measured**.
+
+**The launch.** The launcher's double fork left the waker in its own session and process
+group. Its parent was the user's systemd subreaper, not `agy`. The waker found two loopback
+ports, exactly one of which answered Heartbeat with the token, and every probe check passed. The
+row went from `starting` to `no_conversation`. After the first prompt, once the hook had
+recorded the conversation, it went to `on`.
+
+**After-last-call delivery (G3 acceptance, second case): passed, twice.** Mail sent to the idle
+session was rung within one cycle: one `SendAgentMessage`, answered 200 `{}`. That ring started
+a turn whose invocation 0 carried the notice, and a later call in the same turn committed it:
+`announced_through` moved to the message, `notice_pending` went back to `null`, and
+`rings_undelivered` went back to 0. In the second run (`--dangerously-skip-permissions`, with
+the sender registered) the agent read the message and replied, and the reply ("pong-b2") reached
+the sender's inbox. `spanreed list` showed the row `on (live)` and the status `idle` afterwards.
+
+**`runState` during a permission prompt.** In the first run, the rung turn stopped at `agy`'s
+prompt to allow the MCP tool `recv_messages`. While the prompt waited, `GetConversation` read
+`RUN_STATE_RUNNING`. The row's status was `working`, and the record's `running_since` was set.
+An `ask_question` pick-list was not tried.
+
+**A dead waker.** After `kill -9`, the waker did not linger as a zombie: its parent reaped it.
+`spanreed list` showed `waker_dead`, with the note "waker pid N is not running; restart with
+`spanreed agy`". A `spanreed send` to the session exited 3, saying "QUEUED, NOT WOKEN".
+
+**`agy` exiting.** When `agy` was ended with a live waker, the waker deleted the record, token,
+lock and `.fast` within one cycle, and kept its log. One cycle before that, it had logged `held`
+for the conversation: `agy` released the presence lock before its pid went away. When `agy` was
+ended with the waker already dead, the next `spanreed list` removed the same files.
+
+**`spanreed agy --doctor`.**
+- Every check passed, without a model call, with the plugin installed.
+- Without the plugin, the plugin check failed and said how to install it.
+- With `--pid` against a live session, the probe and the lock table passed, the port matched
+  the record, and `agy` held exactly the recorded conversation's presence lock.
+- The throwaway server **needs what `agy` needs to start**. With `modelProvider` set to `gemini`
+  in `settings.json` and no `GEMINI_API_KEY`, `agy` printed an error and exited at once, and
+  the doctor reported that `agy` had exited.
+- `agy`'s log has a line for each of the two ports, "for HTTPS (gRPC)" and "for HTTP". The
+  cross-check matches only the second.
+
+Not measured: macOS (every form there is unit-tested against canned `lsof` and `sysctl` output
+only); `ask_question`; the backoff past the first ring and the move to `off` against a real
+server (unit-tested); the watchdog on a real hang.
