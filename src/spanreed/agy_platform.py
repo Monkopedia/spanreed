@@ -472,14 +472,21 @@ def presence_locks_held(
         if result is None:
             return None
         rc, out = result
-        if rc not in (0, 1) or (rc == 1 and out.strip()):
+        # lsof exits 1 when any named file is open by nobody, and still lists the
+        # ones that are open: stale lock files of ended conversations stay on disk,
+        # so rc 1 with output is an answer (review 6290753146).
+        if rc not in (0, 1):
             return None
         held: set[str] = set()
         current = -1
         lock = ""
         for line in out.splitlines():
+            if not line or line[0] not in "pfln":
+                return None  # output that does not parse cannot answer
             if line.startswith("p"):
-                current = int(line[1:]) if line[1:].isdecimal() else -1
+                if not line[1:].isdecimal():
+                    return None
+                current = int(line[1:])
             elif line.startswith("f"):
                 lock = ""
             elif line.startswith("l"):

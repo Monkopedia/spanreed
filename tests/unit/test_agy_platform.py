@@ -327,6 +327,16 @@ class TestDarwinPresenceLocks:
     def test_open_by_nobody_is_an_empty_answer(self, presence: Path) -> None:
         assert self._held(presence, (1, "")) == set()
 
+    def test_rc_1_with_output_is_an_answer(self, presence: Path) -> None:
+        # Review 6290753146, measured with lsof 4.99.7: one named file open by nobody
+        # makes lsof exit 1, and it still lists the ones that are open.
+        out = f"p42\nf5\nlW\nn{presence}/a.lock\n"
+        assert self._held(presence, (1, out)) == {"a"}
+
+    def test_output_that_does_not_parse_cannot_answer(self, presence: Path) -> None:
+        assert self._held(presence, (0, "?unexpected\n")) is None
+        assert self._held(presence, (1, "pnot-a-pid\n")) is None
+
     def test_timeout_or_error_cannot_answer(self, presence: Path) -> None:
         assert self._held(presence, None) is None
         assert self._held(presence, (2, "")) is None
