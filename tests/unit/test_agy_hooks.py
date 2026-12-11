@@ -365,6 +365,22 @@ class TestConversationRule:
         bus.stop(conv=OTHER)
         assert bus.record.conversation_seen_by == "Stop"
 
+    def test_session_start_adoption_restores_the_fast_path(self, bus: Bus) -> None:
+        # Review 6290568127: after /clear, SessionStart adopts the new conversation.
+        # It must rewrite .fast after that write, or every later call runs Python.
+        bus.start()
+        bus.mail()
+        bus.pre(0)
+        bus.pre(1)  # commits; .fast is written
+        assert bus.fast() != ""
+        bus.held = {OTHER}  # /clear
+        bus.start(OTHER)
+        assert bus.record.conversation_id == OTHER
+        for inv in range(3):
+            assert bus.pre(inv, conv=OTHER) == "{}"
+        st = bus.inbox.stat()
+        assert bus.fast() == f"{st.st_size} {st.st_ino} {bus.inbox}\n"
+
     def test_both_held_is_ignored(self, bus: Bus) -> None:
         bus.start()
         bus.mail()

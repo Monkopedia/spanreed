@@ -44,7 +44,10 @@ from spanreed.agy_record import (
 DEADLINE_S = 3.0
 HARD_LIMIT_S = 4.5
 FALLBACK_DEADLINE_S = 2.5
-"""Used when the process's own start time cannot be read: from Python's start."""
+"""Used when the process's own start time cannot be read. It counts from when this
+module was imported, which is about 0.1-0.2 s after the process started, so the
+deadline is shorter to make up for it, and the hard limit lands that much late
+(still before ``agy``'s 5 s timeout)."""
 LOCK_WAIT_S = 2.0
 NOTICE_MAX_LINES = 20
 """How many messages a notice names one by one; the rest are counted. Bounds the
@@ -433,6 +436,7 @@ def session_start(ctx: Context, event: Event, state_root: Path) -> str:
             handle, adopted = apply_conversation_rule(record, event, s.pid, ctx.clock, ctx.holds)
             if handle and adopted:
                 _write(ctx, record, empty_fast_first=True)
+                _after_write_fast(ctx, record)
     except LockTimeout:
         pass
     if agent_id is None:
