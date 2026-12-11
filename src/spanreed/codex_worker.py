@@ -140,8 +140,8 @@ RATE_LIMITS_UPDATED = "account/rateLimits/updated"
 
 OBSERVED_STATUS: dict[str, Status] = {
     # `thread/status/changed` reports the thread's own active/idle transitions.
-    # The bus has four levels and Codex has two; a worker has no human to need,
-    # so neither `needs_input` nor `blocked` is reachable from this mapping.
+    # A worker has no human to need, so `needs_input` is unreachable. `blocked`
+    # is reached only through SYSTEM_ERROR, below, which carries a reason.
     "active": "working",
     "running": "working",
     "idle": "idle",
@@ -149,6 +149,15 @@ OBSERVED_STATUS: dict[str, Status] = {
 }
 """Codex thread status → bus status, keyed by ``ThreadStatus.type``. Unknown
 values are logged and ignored rather than guessed at."""
+
+SYSTEM_ERROR = "systemError"
+
+SYSTEM_ERROR_FOCUS_PREFIX = "BLOCKED: Codex reported systemError"
+"""How a ``systemError`` reason starts in ``focus``. Registration keeps
+``focus`` across a restart, so a restarted worker uses this to recognise and
+clear a reason its predecessor left behind."""
+"""Not in :data:`OBSERVED_STATUS`: it maps to ``blocked`` *with a reason*, which
+a plain mapping cannot carry. See :meth:`CodexWorker._block_on_system_error`."""
 
 FULL_ACCESS_BANNER = (
     "!!! MODE=full: sandbox=danger-full-access, approvalPolicy=never. This worker runs "
@@ -543,6 +552,10 @@ class CodexWorker:
         self.client.on_protocol_error = self.handle_protocol_fault
         self.thread_id: str | None = None
         self.rate_limits: dict[str, Any] | None = None
+        self._blocked_reason: str | None = None
+        """The ``focus`` this worker wrote when the thread reported
+        ``systemError``, so it is cleared on the next transition and nothing
+        else's focus is."""
         """Latest ``account/rateLimits/updated`` payload, or None if none seen."""
         self._cursor: str | None = None
         self._registered = False
@@ -633,6 +646,11 @@ class CodexWorker:
         self._registered = True
         self._cursor = self.store.get_cursor(config.agent_id)
         self.store.set_status(config.agent_id, "idle")
+        if (agent.focus or "").startswith(SYSTEM_ERROR_FOCUS_PREFIX):
+            # Registration preserves focus, so a predecessor's systemError
+            # reason would otherwise sit beside a fresh thread forever.
+            self.store.set_focus(config.agent_id, None)
+            self.log.write("[codex-worker] cleared a systemError reason left by a previous run")
         self.log.write(
             f"[codex-worker] registered as {agent.agent_id} (pid {agent.pid}); "
             f"inbox cursor={self._cursor or '(none — the whole inbox is pending)'}"
@@ -878,10 +896,10 @@ class CodexWorker:
                 f"worker is still on the bus and will answer again once the directory is "
                 f"restored.",
             )
-            self.store.set_status(config.agent_id, "idle")
+            self._set_status("idle")
             return
 
-        self.store.set_status(config.agent_id, "working")
+        self._set_status("working")
         started = time.monotonic()
         try:
             self.client.turn_start(self.thread_id, _turn_input(message), **self._turn_params())
@@ -917,7 +935,7 @@ class CodexWorker:
             # message would go with it.
             self.log.write(f"[codex-worker] turn/start failed: {type(exc).__name__}: {exc}")
             self._reply(message, f"[codex-worker {config.name}] the turn could not start: {exc}")
-            self.store.set_status(config.agent_id, "idle")
+            self._set_status("idle")
             return
 
         body = self._reply_body(result)
@@ -928,7 +946,7 @@ class CodexWorker:
             f"reply={len(body)} chars"
         )
         self._reply(message, body)
-        self.store.set_status(config.agent_id, "idle")
+        self._set_status("idle")
 
     # -- handlers ----------------------------------------------------------
 
@@ -1257,12 +1275,45 @@ class CodexWorker:
         if isinstance(raw, dict):
             raw = cast("dict[str, object]", raw).get("type")
         key = raw if isinstance(raw, str) else ""
+        if key == SYSTEM_ERROR:
+            self._block_on_system_error(params)
+            return
         status = OBSERVED_STATUS.get(key)
         if status is None:
             self.log.write(f"[codex-worker] {THREAD_STATUS_CHANGED} (unmapped) {_render(params)}")
             return
-        self.store.set_status(self.config.agent_id, status)
+        self._set_status(status)
         self.log.write(f"[codex-worker] observed thread status {key} → bus status {status}")
+
+    def _block_on_system_error(self, params: dict[str, Any]) -> None:
+        """``systemError`` → ``blocked``, with the reason, and keep running.
+
+        Owner decision, 2026-12-10 (#162). The registry has no status-reason
+        field, so the reason goes in ``focus``, the one free-text field
+        ``spanreed list`` shows beside the status. The worker sets no focus of
+        its own, so nothing is overwritten. The worker stays up: a turn that
+        then fails already replies to its sender with the error, and the next
+        status transition, observed or the per-turn floor, clears both.
+        """
+        reason = (
+            f"{SYSTEM_ERROR_FOCUS_PREFIX} for thread {self.thread_id}. "
+            f"The worker is still running; see {self.config.log_path}"
+        )
+        self.store.set_status(self.config.agent_id, "blocked")
+        self.store.set_focus(self.config.agent_id, reason)
+        self._blocked_reason = reason
+        self.log.write(
+            f"[codex-worker] observed thread status {SYSTEM_ERROR} → bus status blocked, "
+            f"focus set to the reason. The worker stays up. Payload: {_render(params)}"
+        )
+
+    def _set_status(self, status: Status) -> None:
+        """Write a status, clearing a ``systemError`` reason this worker set."""
+        self.store.set_status(self.config.agent_id, status)
+        if self._blocked_reason is not None:
+            self.store.set_focus(self.config.agent_id, None)
+            self._blocked_reason = None
+            self.log.write(f"[codex-worker] left blocked (now {status}); cleared the reason")
 
 
 def _as_mapping(value: object) -> dict[str, Any]:

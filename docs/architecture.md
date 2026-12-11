@@ -203,13 +203,23 @@ status" above), and `last_seen` has been shown unreliable in practice
 Two qualifications this section originally lacked. First, *observed* only works if somebody reads
 the socket — see "The idle read" below. Second, the mapping is not free. The schema has four
 thread states (`notLoaded`, `idle`, `systemError`, `active`) and the bus has four statuses, and they
-do not line up. A worker has no human to need, so `active`→`working` and `idle`→`idle` is the whole
-map; `needs_input` and `blocked` are unreachable for a Codex worker. **`notLoaded` and
-`systemError` are outside the map: they are logged `(unmapped)` and ignored**, and the registry
-keeps whatever it last showed. Any other value is treated the same way rather than guessed at.
-The owner has decided that `systemError` should show on the bus as `blocked`, with the reason,
-while the worker stays up (open-questions.md). That is implemented in #163; until it lands, this
-code logs and ignores it. The worker also sets `working`/`idle` around each
+do not line up. A worker has no human to need, so `needs_input` is unreachable. The map is:
+
+- `active` → `working`, whatever its `activeFlags`;
+- `idle` → `idle`;
+- `systemError` → **`blocked`, with the reason**. The owner decided this on 2026-12-10
+  ([#162 comment](https://github.com/Monkopedia/spanreed/pull/162#issuecomment-7605646031)): map
+  it to `blocked` on the bus with the reason, and keep the worker up. The registry
+  has no status-reason field, so the reason goes in `focus`, which `spanreed list` shows beside
+  the status: `BLOCKED: Codex reported systemError for thread <id>. The worker is still running;
+  see <log>`. **The worker stays up.** A turn that then fails already replies to its sender with
+  the error. **The end-of-turn floor leaves an observed `blocked` alone**, so a `systemError`
+  streamed during a turn, the likeliest time for one, is still showing after the turn ends. The
+  next real transition clears the status and that `focus`: an observed `active` or `idle`, or
+  the `working` the worker sets when it starts the next turn. A restarted worker also clears a reason its predecessor left behind, because
+  registration preserves `focus`.
+- `notLoaded` is outside the map. It is logged `(unmapped)` and ignored, and the registry keeps
+  whatever it last showed. Any other value is treated the same way rather than guessed at. The worker also sets `working`/`idle` around each
 turn itself as a floor. An observed transition overwrites that whenever one arrives, so the
 authoritative source still wins where it exists.
 
