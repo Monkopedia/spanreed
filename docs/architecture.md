@@ -469,14 +469,13 @@ Resolved since:
 
 ## Antigravity sessions
 
-**Being built, in stages** ([#140](https://github.com/Monkopedia/spanreed/issues/140)). **Built:**
-the launcher up to the `exec` except the waker, the session record and token, the identity rule
-(`SPANREED_AGY_SESSION`), the registry row's `agy` field with the `waker_dead` overlay, peers'
-copies of it, `delivery_verdict`, stale-record cleanup, and the plugin (`plugins/spanreed-agy/`)
-with its three hooks and the PreInvocation shim, so mail is announced at the next model call.
-**Not built yet:** the waker with its probe and `--doctor`. Until the waker exists, every
-session's row reads `waker_dead` ("no waker recorded"), so senders are told it will not be
-woken. An
+**Built** ([#140](https://github.com/Monkopedia/spanreed/issues/140), in three stages): the
+launcher, the session record and token, the identity rule (`SPANREED_AGY_SESSION`), the registry
+row's `agy` field with the `waker_dead` overlay, peers' copies of it, `delivery_verdict`,
+stale-record cleanup, the plugin (`plugins/spanreed-agy/`) with its three hooks and the
+PreInvocation shim, the waker with its probe, and `--doctor`. Both acceptance tests passed
+against `agy` 1.5.28 on Linux (findings.md, Tests 16 and 17). The macOS forms are built and
+unit-tested against canned output, **not measured**. An
 **Antigravity session** is an interactive Antigravity CLI (`agy`) session with a person sitting in
 it, on the bus the way a Claude session is: registered, using the bus's MCP tools, and **woken when
 mail arrives while it is idle**. Claude gets that last property from the inbox Monitor, and `agy`
@@ -636,7 +635,7 @@ person validates them on a Mac (below).
 | Check (as `--doctor` names it) | Linux (measured unless noted) | macOS (designed, not measured) | If it cannot answer |
 |---|---|---|---|
 | `ports` | `/proc/<pid>/fd` socket inodes against `/proc/<pid>/net/tcp`, `tcp6` | `lsof -b -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn` (3 s timeout, child killed), keeping `127.0.0.1` and `[::1]` | no port: wake `off`, "port lookup failed: <reason>" |
-| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (measured, Test 16) | `lsof -b -F pfl <lock file>` (3 s timeout in the waker, the deadline's remainder in a hook; child killed), the `l` (lock) field for `agy`'s pid | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later: a hook ignores that event; the waker sets `blind`, "presence lock unreadable", for that cycle and does not ring |
+| `lock_table` (is a presence lock held, and by whom) | `/proc/locks`, a `FLOCK` row with the pid and the lock file's inode (measured, Test 16) | `lsof -b -F pfl <lock file>` (the deadline's remainder in a hook, 3 s in the doctor's self-test; child killed), the `l` (lock) field for `agy`'s pid. The waker reads every presence lock in one `lsof -b -F pfln -- <each lock file>` (3 s), keeping the files whose `l` field is set for `agy`'s pid, so it can count them with one process per cycle | at launch: `lock_table: unavailable`, wake `off`, the hooks fall back (below). Later: a hook ignores that event; the waker sets `blind`, "presence lock unreadable", for that cycle and does not ring |
 | `liveness` (alive, zombie, start time) | `kill(pid, 0)`; `/proc/<pid>/stat` state and field 22 (clock ticks since boot) | `kill(pid, 0)`; `sysctl` `kern.proc.pid.<pid>` through `ctypes`: `p_stat` (`SZOMB` is a zombie) and `p_starttime` (microseconds since the epoch) | see "Liveness that cannot answer" below; never a deletion |
 | `hook_start` (the hook's own start time, for its deadline) | `/proc/self/stat` field 22 | the same `sysctl` read, on its own pid | the deadline is 2.5 s from when the hook module loads (about 0.1-0.2 s after the process starts) instead of 3 s from the process's start, so the 4.5 s hard limit lands that much late, still before `agy`'s 5 s timeout |
 | `stat` (the shim's size and inode) | `stat -c '%s %i'` | `stat -f '%z %i'` | the shim `exec`s Python, which reads the inbox itself |
@@ -897,7 +896,9 @@ change to any rule below must keep all three.
        stays alive, and the overlay goes on reading the row as it was. This residual is
        shared with the whole pid-based liveness model ("Liveness / staleness" in protocol.md),
        so it is stated, not fixed (item 6 of "Not verified yet").
-     A dead waker reads `waker_dead`.
+     A dead waker reads `waker_dead`. **The launch is not under the watchdog**: the port
+     search alone may take 15 s, plus the probe's calls at 3 s each. A launch that hangs
+     leaves wake `starting`, which is not live.
    - **Status readable and idle:** it rings unless the backoff forbids, and every ring counts.
      The count goes back to 0 only when a hook commits, or when nothing at all is past the marker
      and nothing is pending, so mail that is still undelivered cannot reset it. After 3 rings
@@ -915,8 +916,8 @@ change to any rule below must keep all three.
      `held`, `blind`, `stalled`, `off` and `waker_dead`. A wake value a reader does not know
      counts as not live (protocol.md).
 
-   **One exception, bounded:** while `runState` reads `RUNNING` (a long turn, or perhaps a
-   permission prompt; not measured), mail waits under `on` until that turn's next model call.
+   **One exception, bounded:** while `runState` reads `RUNNING` (a long turn, or a permission
+   prompt, measured in Test 17), mail waits under `on` until that turn's next model call.
    Nothing can deliver it sooner. After 10 minutes of `RUNNING` with that mail waiting, wake is
    `stalled`, which is not live (G18; "How wake is chosen").
 3. **The shim never skips an event that the Python hook would deliver on.**
@@ -1076,7 +1077,8 @@ makes has a 3 s timeout.**
 **If the status read fails, times out or returns a value the waker does not know (G17),** it
 cannot tell idle from running. Wake becomes `blind` until a read succeeds, and the note says
 why. While `blind` for this cause, and only this one, the waker rings **without** the idle check,
-under the same backoff. A ring
+under the same backoff: the delay after each ring steps through 15 s, 60 s and 240 s by the rings
+sent while `blind`, and stays at 240 s. A ring
 into a running turn is harmless (measured: it is read within the turn). Only a ring that
 **fails** (a non-200 or a timeout) counts toward the limit of 3. A 200 does not count, because
 without a status the waker cannot tell a dropped ring from a turn that is simply long. Counting
@@ -1143,7 +1145,8 @@ hook at that turn's next model call. If the turn has no further model call, `run
 idle with the mail still undelivered, and the waker rings then. A stale `runState` (it is read
 every 2 s) can still send a ring into a running turn, which is harmless as above.
 `queuedMessages` is the person's setting, and spanreed does not touch it. **While a permission
-prompt or `ask_question` waits**, `runState` may read `RUNNING` (not measured). Then wake stays
+prompt waits**, `runState` reads `RUNNING` (measured for an MCP tool's permission prompt, Test
+17; `ask_question` not measured). Then wake stays
 `on` and the mail is held. It is delivered at the turn's next model call, once the person
 answers. That delay is usually short, since the person is usually at the screen. When they
 are not, after 10 minutes wake is `stalled` (G18).
@@ -1238,10 +1241,11 @@ changes. This is the Codex precedent: the status is observed, and an observed ch
 status the agent set itself. A `needs_input` or `blocked` that the agent sets with `set_status`
 stands until the next observed change.
 
-Not measured: what `runState` reads while a permission prompt or an `ask_question` pick-list is
-waiting for the person. If it reads `RUNNING`, the row says `working` while the session in fact
-waits for a human, which is the very case status exists to show. Delivery copes, as "Delivery"
-says, but the status does not. It is item 3 of "Not verified yet (Antigravity)".
+Measured (Test 17): while an MCP tool's permission prompt waits for the person, `runState`
+reads `RUNNING`, so the row says `working` while the session in fact waits for a human, which is
+the very case status exists to show. Delivery copes, as "Delivery" says, but the status does
+not. An `ask_question` pick-list was not measured (item 3 of "Not verified yet
+(Antigravity)").
 
 ### Version policy: check and warn, no pinning
 
@@ -1404,7 +1408,8 @@ kept here, with the answer, so the list's numbering stays stable.
    by that turn's final call, and SessionStart's by the first call. Still open: when a
    `SendAgentMessage` queued mid-turn is drained, before or after the hook.
 2. *Measured, yes:* the MCP server inherits `SPANREED_AGY_SESSION`, and its parent is `agy`.
-3. `runState` while a permission prompt or `ask_question` is waiting (see "Status").
+3. *Partly measured:* `runState` reads `RUNNING` while an MCP tool's permission prompt waits
+   (Test 17). Still open: an `ask_question` pick-list (see "Status").
 4. *Partly measured:* **Esc during a model call fires no Stop**, and that call's injected
    `systemMessage` **is kept** in the trajectory (the next turn's model quoted it). So the
    residual's (a) happens and its (c) did not: a cancelled notice is rolled back by the next
@@ -1463,7 +1468,8 @@ does not merge until both pass against a real `agy`:
 - **Mid-turn delivery:** mail sent while a turn runs (during a tool call) is announced by the
   hook at that turn's next model call, and the marker commits. **Passed** (Test 16).
 - **After-last-call delivery:** mail sent after the turn's last model call is delivered by a
-  ring once `runState` reads idle, and the turn that ring starts announces it.
+  ring once `runState` reads idle, and the turn that ring starts announces it. **Passed**
+  (Test 17).
 
 ## Sleepers: agents that sleep and wake on mail
 

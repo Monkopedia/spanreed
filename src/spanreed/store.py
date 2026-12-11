@@ -472,6 +472,24 @@ class StateStore:
                     return agent
             return None
 
+    def set_agy_wake(self, agent_id: str, pid: int, pid_start: int | None, agy: AgyRow) -> bool:
+        """Write an Antigravity session's wake state onto its row (the waker's write).
+
+        Only while the row is still that session's: the same pid, the same start
+        time where the row has one, and an ``agy`` field. Returns whether it
+        wrote. A row taken over by another process is left alone.
+        """
+        with self._registry_lock():
+            agents = self._read_registry_unlocked()
+            for agent in agents:
+                same = agent.pid == pid and agent.pid_start in (None, pid_start)
+                if agent.agent_id == agent_id and same and agent.agy is not None:
+                    if agent.agy != agy:
+                        agent.agy = agy
+                        self._write_registry_unlocked(agents)
+                    return True
+            return False
+
     def deregister_agent(self, agent_id: str) -> None:
         """Remove an agent from the registry. No-op if not present."""
         with self._registry_lock():

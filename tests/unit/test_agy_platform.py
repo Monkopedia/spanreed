@@ -222,3 +222,150 @@ def test_run_bounded_kills_on_timeout() -> None:
     assert agy_platform.run_bounded(["sleep", "5"], 0.2) is None
     assert time.monotonic() - start < 2
     assert agy_platform.run_bounded(["sh", "-c", "echo hi"], 2) == (0, "hi\n")
+
+
+# ---------------------------------------------------------------- stage 3: the waker's reads
+
+_FLOCKER = (
+    "import fcntl,sys; f=open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX);"
+    " print('held', flush=True); sys.stdin.read()"
+)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the /proc form")
+def test_linux_listen_ports_finds_a_loopback_listener() -> None:
+    import socket
+
+    with socket.socket() as listener, socket.socket() as other:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        other.bind(("127.0.0.1", 0))  # bound, not listening
+        port = listener.getsockname()[1]
+        ports = agy_platform.listen_ports(os.getpid(), timeout=1)
+        assert ports is not None and port in ports
+        assert other.getsockname()[1] not in ports
+
+
+def test_listen_ports_of_a_dead_pid_cannot_answer() -> None:
+    assert agy_platform.listen_ports(2**22 + 1, timeout=1, platform="linux") is None
+
+
+class TestDarwinPorts:
+    """``lsof -b -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn`` (designed, not measured)."""
+
+    def _ports(self, result: tuple[int, str] | None) -> list[int] | None:
+        def run(argv: list[str], timeout: float) -> tuple[int, str] | None:
+            assert argv[:3] == ["lsof", "-b", "-nP"] and "-sTCP:LISTEN" in argv
+            return result
+
+        return agy_platform.listen_ports(42, timeout=3, platform="darwin", run=run)
+
+    def test_loopback_only(self) -> None:
+        out = "p42\nf9\nn127.0.0.1:5000\nf10\nn[::1]:6000\nf11\nn*:7000\nf12\nn10.0.0.2:8000\n"
+        assert self._ports((0, out)) == [5000, 6000]
+
+    def test_none_listening_is_an_empty_answer(self) -> None:
+        assert self._ports((1, "")) == []
+
+    def test_timeout_or_error_cannot_answer(self) -> None:
+        assert self._ports(None) is None
+        assert self._ports((2, "")) is None
+
+
+@pytest.fixture
+def presence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    directory = tmp_path / "presence"
+    directory.mkdir()
+    monkeypatch.setattr(agy_platform, "presence_dir", lambda: directory)
+    return directory
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the /proc/locks form")
+def test_linux_presence_locks_held_by_a_pid(presence: Path) -> None:
+    for name in ("conv-a", "conv-b"):
+        (presence / f"{name}.lock").write_text("")
+    child = subprocess.Popen(
+        [sys.executable, "-c", _FLOCKER, str(presence / "conv-a.lock")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None and child.stdout.readline().strip() == "held"
+        assert agy_platform.presence_locks_held(child.pid, timeout=1) == {"conv-a"}
+        assert agy_platform.presence_locks_held(os.getpid(), timeout=1) == set()
+    finally:
+        assert child.stdin is not None
+        child.stdin.close()
+        child.wait()
+    assert agy_platform.presence_locks_held(child.pid, timeout=1) == set()
+
+
+class TestDarwinPresenceLocks:
+    """``lsof -b -F pfln -- <every presence lock>`` (designed, not measured)."""
+
+    def _held(
+        self, presence: Path, result: tuple[int, str] | None, pid: int = 42
+    ) -> set[str] | None:
+        for name in ("a", "b"):
+            (presence / f"{name}.lock").write_text("")
+
+        def run(argv: list[str], timeout: float) -> tuple[int, str] | None:
+            assert argv[:4] == ["lsof", "-b", "-F", "pfln"] and argv[4] == "--"
+            assert sorted(Path(p).name for p in argv[5:]) == ["a.lock", "b.lock"]
+            return result
+
+        return agy_platform.presence_locks_held(pid, timeout=3, platform="darwin", run=run)
+
+    def test_only_locked_files_of_that_pid(self, presence: Path) -> None:
+        out = (
+            f"p42\nf5\nlW\nn{presence}/a.lock\nf6\nl \nn{presence}/b.lock\n"
+            f"p77\nf3\nlW\nn{presence}/b.lock\n"
+        )
+        assert self._held(presence, (0, out)) == {"a"}
+
+    def test_open_by_nobody_is_an_empty_answer(self, presence: Path) -> None:
+        assert self._held(presence, (1, "")) == set()
+
+    def test_timeout_or_error_cannot_answer(self, presence: Path) -> None:
+        assert self._held(presence, None) is None
+        assert self._held(presence, (2, "")) is None
+
+    def test_no_lock_files_needs_no_lsof(self, presence: Path) -> None:
+        def run(argv: list[str], timeout: float) -> tuple[int, str] | None:
+            raise AssertionError("lsof was run")
+
+        assert agy_platform.presence_locks_held(1, timeout=3, platform="darwin", run=run) == set()
+
+
+def test_other_platforms_cannot_answer() -> None:
+    assert agy_platform.presence_locks_held(1, timeout=1, platform="other") is None
+    assert agy_platform.listen_ports(1, timeout=1, platform="other") is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the /proc/locks reader")
+def test_lock_table_selftest_passes_on_linux(tmp_path: Path) -> None:
+    assert agy_platform.lock_table_selftest(tmp_path) is None
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_lock_table_selftest_catches_a_reader_that_sees_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An lsof that does not report flock locks reads as "not held": the test must fail.
+    def blind(path: Path, *, timeout: float, platform: object = None) -> set[int]:
+        return set()
+
+    monkeypatch.setattr(agy_platform, "lock_holders", blind)
+    failure = agy_platform.lock_table_selftest(tmp_path)
+    assert failure is not None and "did not see the test child's lock" in failure
+
+
+def test_lock_table_selftest_reports_an_unreadable_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unreadable(path: Path, *, timeout: float, platform: object = None) -> None:
+        return None
+
+    monkeypatch.setattr(agy_platform, "lock_holders", unreadable)
+    assert agy_platform.lock_table_selftest(tmp_path) == "the lock table could not be read"

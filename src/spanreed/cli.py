@@ -847,6 +847,14 @@ def _cmd_agy(args: argparse.Namespace) -> int:
     """Run an interactive Antigravity CLI session on the bus (#140)."""
     from spanreed.agy_launcher import run as run_agy
 
+    if args.doctor or args.pid is not None:
+        from spanreed.agy_doctor import run as run_doctor
+        from spanreed.agy_record import AgyDir
+
+        if args.pid is not None and not args.doctor:
+            print("spanreed agy: --pid goes with --doctor", file=sys.stderr)
+            return 2
+        return run_doctor(pid=args.pid, agy_dir=AgyDir(default_state_root() / "agy"))
     agy_args: list[str] = list(args.agy_args)
     if agy_args[:1] == ["--"]:
         agy_args = agy_args[1:]
@@ -1282,6 +1290,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_agy.add_argument(
         "--name", help="Display name N; the id is agent-<N> (default: agy-<basename of cwd>)"
+    )
+    p_agy.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Check this machine's agy, plugin and platform readers (no model call)",
+    )
+    p_agy.add_argument(
+        "--pid", type=int, help="With --doctor: check the running launched session P"
     )
     p_agy.add_argument("agy_args", nargs=argparse.REMAINDER, help="-- AGY_ARGS...")
 

@@ -1,0 +1,190 @@
+"""``spanreed agy --doctor`` (#140, stage 3): each check by name, pass or fail.
+
+The throwaway-server path needs a real ``agy`` and is run by hand (findings.md,
+Test 17). Everything else is exercised here, the platform checks for real on
+this machine.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from spanreed import agy_doctor, agy_platform, cli
+from spanreed.agy_doctor import Report
+from spanreed.agy_launcher import VersionCheck, prepare
+from spanreed.store import StateStore
+from tests.unit.test_agy_waker import CONV, PORT, FakeServer
+
+linux_only = pytest.mark.skipif(sys.platform != "linux", reason="Linux readers")
+
+
+def _fake_agy(tmp_path: Path, plugins: object) -> str:
+    script = tmp_path / "agy"
+    script.write_text(f"#!/bin/sh\ncat <<'EOF'\n{json.dumps(plugins)}\nEOF\n")
+    script.chmod(0o755)
+    return str(script)
+
+
+class TestPlugin:
+    def test_installed_and_enabled(self, tmp_path: Path) -> None:
+        agy = _fake_agy(tmp_path, [{"name": "spanreed-agy", "enabled": True, "version": "1"}])
+        check = agy_doctor.check_plugin(agy)
+        assert check.ok and "installed and enabled" in check.meaning
+
+    def test_disabled(self, tmp_path: Path) -> None:
+        agy = _fake_agy(tmp_path, [{"name": "spanreed-agy", "enabled": False}])
+        check = agy_doctor.check_plugin(agy)
+        assert not check.ok and "agy plugin enable spanreed-agy" in check.meaning
+
+    def test_missing(self, tmp_path: Path) -> None:
+        check = agy_doctor.check_plugin(_fake_agy(tmp_path, [{"name": "other"}, 3]))
+        assert not check.ok and "not installed" in check.meaning
+
+    def test_not_json(self, tmp_path: Path) -> None:
+        check = agy_doctor.check_plugin(_fake_agy(tmp_path, "nope") + "")
+        assert not check.ok
+
+
+@linux_only
+def test_platform_checks_pass_here() -> None:
+    import time
+
+    for check in (
+        agy_doctor.check_lock_table(),
+        agy_doctor.check_liveness(),
+        agy_doctor.check_hook_start(time.monotonic()),
+        agy_doctor.check_stat(),
+    ):
+        assert check.ok, check
+
+
+def test_a_lock_reader_that_sees_nothing_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    def saw_nothing(_d: Path) -> str:
+        return "it saw nothing"
+
+    monkeypatch.setattr(agy_platform, "lock_table_selftest", saw_nothing)
+    check = agy_doctor.check_lock_table()
+    assert not check.ok and check.output == "it saw nothing"
+    assert "lock_table: unavailable" in check.meaning
+
+
+def test_an_unreadable_start_time_fails_hook_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unreadable(_pid: int) -> None:
+        return None
+
+    monkeypatch.setattr(agy_platform, "process_age", unreadable)
+    check = agy_doctor.check_hook_start(0.0)
+    assert not check.ok and "2.5 s" in check.meaning
+
+
+def test_no_stat_form_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agy_platform, "stat_form", lambda: None)
+    assert not agy_doctor.check_stat().ok
+
+
+def test_a_report_prints_each_check_and_its_output() -> None:
+    out = io.StringIO()
+    report = Report(out)
+    report.add(agy_doctor.Check("a", True, "fine", "hidden"))
+    report.add(agy_doctor.Check("b", False, "broken", "why"))
+    assert out.getvalue() == "[pass] a: fine\n[FAIL] b: broken\n         why\n"
+    assert not report.ok
+
+
+@pytest.fixture
+def session(store: StateStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> int:
+    def version(_path: str) -> VersionCheck:
+        return VersionCheck("1.5.28", True, None)
+
+    def which(_name: str) -> str:
+        return "/opt/bin/agy"
+
+    pid = os.getpid()
+    prepare(
+        store,
+        name="lab",
+        agy_args=[],
+        cwd=tmp_path,
+        environ={},
+        pid=pid,
+        which=which,
+        version_check=version,
+    )
+    with store.agy.lock(pid, timeout=1):
+        record = store.agy.read(pid)
+        assert record is not None
+        record.port = PORT
+        record.conversation_id = CONV
+        store.agy.write(record)
+
+    def ports(_p: int, timeout: float) -> list[int]:
+        return [PORT, PORT + 1]
+
+    monkeypatch.setattr(agy_platform, "listen_ports", ports)
+    return pid
+
+
+def test_doctor_pid_probes_the_running_session(
+    store: StateStore, session: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def held(_p: int, timeout: float) -> set[str]:
+        return {CONV}
+
+    monkeypatch.setattr(agy_platform, "presence_locks_held", held)
+    out = io.StringIO()
+    report = Report(out)
+    agy_doctor.running_session(report, store.agy, session, http=FakeServer())
+    assert report.ok, out.getvalue()
+    names = [c.name for c in report.checks]
+    assert names[:3] == ["liveness", "ports", "probe heartbeat"] and names[-1] == "lock_table"
+    token = store.agy.read_token(session)
+    assert token and token not in out.getvalue()
+
+
+def test_doctor_pid_flags_a_conversation_agy_no_longer_holds(
+    store: StateStore, session: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def none_held(_p: int, timeout: float) -> set[str]:
+        return set()
+
+    monkeypatch.setattr(agy_platform, "presence_locks_held", none_held)
+    report = Report(io.StringIO())
+    agy_doctor.running_session(report, store.agy, session, http=FakeServer())
+    assert [c.name for c in report.checks if not c.ok] == ["lock_table"]
+
+
+def test_doctor_pid_without_a_session(store: StateStore) -> None:
+    report = Report(io.StringIO())
+    agy_doctor.running_session(report, store.agy, 2**22 + 3)
+    assert not report.ok and report.checks[0].name == "session"
+
+
+def test_doctor_without_agy_still_runs_the_platform_checks(store: StateStore) -> None:
+    out = io.StringIO()
+    assert agy_doctor.run(pid=None, agy_dir=store.agy, out=out, which=lambda _n: None) == 1
+    text = out.getvalue()
+    assert "[FAIL] agy: agy is not on PATH" in text
+    for name in ("lock_table", "liveness", "hook_start", "stat"):
+        assert f"] {name}:" in text
+    assert "some checks FAILED" in text
+
+
+def test_cli_doctor_wiring(state_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SPANREED_STATE_ROOT", str(state_root))
+    seen: list[int | None] = []
+
+    def fake_run(*, pid: int | None, agy_dir: object) -> int:
+        seen.append(pid)
+        return 0
+
+    monkeypatch.setattr(agy_doctor, "run", fake_run)
+    assert cli.main(["agy", "--doctor"]) == 0
+    assert cli.main(["agy", "--doctor", "--pid", "12"]) == 0
+    assert seen == [None, 12]
+    assert cli.main(["agy", "--pid", "12"]) == 2
