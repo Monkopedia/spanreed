@@ -146,13 +146,10 @@ def test_mail_is_delivered_mid_turn_and_after_the_last_call(
     bus: Bus, tmux: Tmux, session: RecordWatch
 ) -> None:
     # G3 (a), mid-turn. A foreground `sleep 20` holds the turn; mail is sent 10 s in.
-    # Without the second sentence, Gemini 3.6 Flash (low) often saw the notice and
-    # finished the turn without reading the mail (2 of 3 local runs, findings.md Test 20).
     tmux.keys(
         "live-agy",
         "Run the shell command 'sleep 20; echo finished' in the foreground, wait for it "
-        "to finish, then say done. If spanreed bus mail arrives meanwhile, read it and do "
-        "what it asks before you finish.",
+        "to finish, then say done.",
     )
     harness.wait_for(
         "the turn to start", lambda: (session.current() or {}).get("conversation_id"), 60, 0.5
