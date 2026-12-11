@@ -225,3 +225,39 @@ def test_cli_doctor_wiring(state_root: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert cli.main(["agy", "--doctor", "--pid", "12"]) == 0
     assert seen == [None, 12]
     assert cli.main(["agy", "--pid", "12"]) == 2
+
+
+@linux_only
+def test_liveness_check_does_not_need_waitid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """macOS's Python has no ``os.waitid``; the first macOS run crashed on it
+    (findings.md, Test 21). The check waits for the zombie by polling instead."""
+    monkeypatch.delattr(os, "waitid", raising=False)
+    check = agy_doctor.check_liveness()
+    assert check.ok, check
+
+
+def test_a_crashing_check_fails_by_name_and_the_rest_still_run(
+    store: StateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def crash() -> agy_doctor.Check:
+        raise AttributeError("module 'os' has no attribute 'waitid'")
+
+    def passing() -> agy_doctor.Check:
+        return agy_doctor.Check("platform", True, "ok")
+
+    def server_crash(_report: Report, _agy: str) -> None:
+        raise OSError("lsof exploded")
+
+    monkeypatch.setattr(agy_doctor, "check_liveness", crash)
+    for name in ("check_lock_table", "check_stat"):
+        monkeypatch.setattr(agy_doctor, name, passing)
+    monkeypatch.setattr(agy_doctor, "throwaway_server", server_crash)
+    out = io.StringIO()
+    code = agy_doctor.run(pid=None, agy_dir=store.agy, out=out, which=lambda _n: "/opt/agy")
+    text = out.getvalue()
+    assert code == 1
+    assert "[FAIL] liveness: the check crashed on this platform" in text
+    assert "AttributeError: module 'os' has no attribute 'waitid'" in text
+    assert "] hook_start:" in text and "] platform:" in text, "later checks still ran"
+    assert "[FAIL] ports: the check crashed on this platform" in text
+    assert "Traceback" not in text

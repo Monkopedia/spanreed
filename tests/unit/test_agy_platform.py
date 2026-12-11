@@ -202,7 +202,7 @@ class TestDarwinLockTable:
             return result
 
         out = agy_platform.lock_holders(target, timeout=1.5, platform="darwin", run=run)
-        assert seen[0][:3] == ["lsof", "-b", "-F"]
+        assert seen[0][:3] == ["lsof", "-F", "pfl"]
         return out
 
     def test_a_lock_field_is_a_holder(self, tmp_path: Path) -> None:
@@ -311,8 +311,8 @@ class TestDarwinPresenceLocks:
             (presence / f"{name}.lock").write_text("")
 
         def run(argv: list[str], timeout: float) -> tuple[int, str] | None:
-            assert argv[:4] == ["lsof", "-b", "-F", "pfln"] and argv[4] == "--"
-            assert sorted(Path(p).name for p in argv[5:]) == ["a.lock", "b.lock"]
+            assert argv[:4] == ["lsof", "-F", "pfln", "--"]
+            assert sorted(Path(p).name for p in argv[4:]) == ["a.lock", "b.lock"]
             return result
 
         return agy_platform.presence_locks_held(pid, timeout=3, platform="darwin", run=run)
@@ -379,3 +379,18 @@ def test_lock_table_selftest_reports_an_unreadable_table(
 
     monkeypatch.setattr(agy_platform, "lock_holders", unreadable)
     assert agy_platform.lock_table_selftest(tmp_path) == "the lock table could not be read"
+
+
+def test_darwin_lsof_shows_no_flock_lock_measured(tmp_path: Path) -> None:
+    """What macOS's ``lsof -F pfln`` printed for a presence lock that ``agy`` held
+    with ``flock`` (first macOS run, findings.md Test 21): the opener, with a blank
+    lock field. So the lsof reader sees no holder, and the launch self-test fails
+    safe (wake off, the hooks' fallback)."""
+    target = tmp_path / "c.lock"
+    target.write_text("")
+    measured = f"p2151\nf92\nl \nn{target}\n"
+
+    def run(argv: list[str], timeout: float) -> tuple[int, str] | None:
+        return (0, measured)
+
+    assert agy_platform.lock_holders(target, timeout=1.0, platform="darwin", run=run) == set()

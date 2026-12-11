@@ -81,6 +81,9 @@ def check_lock_table() -> Check:
     )
 
 
+ZOMBIE_WAIT_S = 5.0
+
+
 def check_liveness() -> Check:
     name = "liveness"
     child = subprocess.Popen(
@@ -101,8 +104,13 @@ def check_liveness() -> Check:
             )
         assert child.stdin is not None
         child.stdin.close()
-        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)  # exited, not reaped
+        # Exited, not reaped: nothing waits on the child until `finally`. Polled
+        # rather than os.waitid(WNOWAIT), which macOS's Python does not have.
         zombie = agy_platform.liveness(child.pid, start)
+        deadline = time.monotonic() + ZOMBIE_WAIT_S
+        while zombie == "alive" and time.monotonic() < deadline:
+            time.sleep(0.05)
+            zombie = agy_platform.liveness(child.pid, start)
         if zombie != "zombie":
             return Check(
                 name,
@@ -360,6 +368,17 @@ def running_session(
         )
 
 
+def guarded(name: str, check: Callable[[], Check]) -> Check:
+    """``check()``, or a FAIL under ``name`` if it raised: one check that crashes on
+    this platform must not hide the others behind a traceback."""
+    try:
+        return check()
+    except Exception as exc:  # any crash is that check's failure
+        return Check(
+            name, False, "the check crashed on this platform", f"{type(exc).__name__}: {exc}"
+        )
+
+
 def run(
     *,
     pid: int | None,
@@ -388,11 +407,23 @@ def run(
             )
         )
         report.add(check_plugin(agy))
-    for check in (check_lock_table(), check_liveness(), check_hook_start(started), check_stat()):
-        report.add(check)
-    if pid is not None:
-        running_session(report, agy_dir, pid)
-    elif agy is not None:
-        throwaway_server(report, agy)
+    platform_checks: list[tuple[str, Callable[[], Check]]] = [
+        ("lock_table", check_lock_table),
+        ("liveness", check_liveness),
+        ("hook_start", lambda: check_hook_start(started)),
+        ("stat", check_stat),
+    ]
+    for name, check in platform_checks:
+        report.add(guarded(name, check))
+    try:
+        if pid is not None:
+            running_session(report, agy_dir, pid)
+        elif agy is not None:
+            throwaway_server(report, agy)
+    except Exception as exc:  # reported by name, as for the checks above
+        name = "session" if pid is not None else "ports"
+        report.add(
+            Check(name, False, "the check crashed on this platform", f"{type(exc).__name__}: {exc}")
+        )
     report.out.write("all checks passed\n" if report.ok else "some checks FAILED (above)\n")
     return 0 if report.ok else 1
