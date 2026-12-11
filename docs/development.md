@@ -62,9 +62,12 @@ collects it (`tests/conftest.py` ignores the directory unless `SPANREED_LIVE=1`)
 | `test_claude.py` | A real interactive `claude` in tmux with the plugin from this checkout: SessionStart registers it, mail to the idle session wakes it through the inbox Monitor, and it replies, threaded. A sleeper: `create --trust`, woken by mail, replies, `sleeper sleep`, woken again into the same conversation, replies, sleeps on its idle timeout, `retire`. | `ANTHROPIC_API_KEY`, `claude`, `tmux` |
 | `test_conjoin.py` | Two state roots joined by a real `conjoin` over real `ssh` to an unprivileged `sshd` on localhost. Mail both ways with no model; then `sleeper create/list/sleep/wake/retire --host` from A on B (with `remote-access on` answered at a pseudo-terminal), and mail from A waking B's sleeper, whose reply comes back over the bridge. | `ssh`, `sshd`; the second test also Claude |
 | `test_agy.py` | `spanreed agy --doctor`; then one `spanreed agy` session with the plugin installed by `agy plugin install`, and both G3 cases: mail during a turn's tool call is announced by a later call of that turn (`invocationNum` > 0) and committed, and mail to the idle session is rung by the waker and committed. Both get a reply over the bus. | `GEMINI_API_KEY`, `agy`, `tmux` |
-| `test_codex.py` | One worker per mode, mail in, one turn, a threaded reply out, and five probes whose effects the test checks itself: a write inside `--cwd`, a write outside it and a request to a local HTTP server (both unescalated), an escalated write, and an `apply_patch` outside. `ask` (answered "n" at a pseudo-terminal): nothing gets out. `auto`: nothing gets out without a logged approval, and the escalation is approved and logged; whether it then leaves the sandbox is not asserted (owner decision on #159, 2026-12-10). `full`: unconfined, and nothing is asked. | `OPENAI_API_KEY`, `codex` |
+| `test_codex.py` | One worker per mode, mail in, one turn, a threaded reply out, and five probes whose effects the test checks itself: a write inside `--cwd`, a write outside it and a request to a local HTTP server (both unescalated), an escalated write, and an `apply_patch` outside. `ask` (answered "n" at a pseudo-terminal): nothing gets out. `auto`: nothing gets out without a logged approval, and the escalation is approved, logged as a possible sandbox escape, and runs outside (owner decision, 2026-12-10, #162). `full`: unconfined, and nothing is asked. After each turn the worker's registry status reads `idle`. | `OPENAI_API_KEY`, `codex` |
 
-A test whose key or CLI is missing skips and says which.
+A test whose key or CLI (or, for `test_conjoin.py`, `sshd`) is missing skips and
+says which. With `SPANREED_LIVE_REQUIRE=1`, which the live workflow sets, it fails
+instead: pytest counts a skip as success, so in the release job a missing secret
+would otherwise let `publish` go ahead untested.
 
 **Models.** The cheapest that still does the work, with the fewest turns:
 Claude `haiku`, agy `gemini-3.6-flash-low`, Codex `gpt-6-luna` at effort `low`.
@@ -79,7 +82,9 @@ numbers are read from its undocumented conversation store and are an estimate.
 `~/.codex`, `~/.ssh/config`), and a woken sleeper's Claude Code takes HOME from the
 password database, not the environment. So off a disposable machine
 `tests/live/run.sh` runs the suite inside bubblewrap, with a scratch directory
-mounted over `$HOME` and its own tmux socket directory, and refuses without `bwrap`.
+mounted over `$HOME` and its own tmux socket directory (with `TMUX` and
+`TMUX_TMPDIR` unset, so tmux cannot reach a server outside it), and refuses
+without `bwrap`.
 `SPANREED_LIVE_DISPOSABLE_HOME=1` runs it directly; set it only where HOME can be
 lost. `PYTEST_ARGS` passes arguments through, e.g.
 `make live PYTEST_ARGS="-v tests/live/test_codex.py"`.
@@ -103,7 +108,11 @@ environment with the three keys removed, and each reaches its CLI only as above.
 **In CI.** `.github/workflows/live.yml` installs `claude` (npm
 `@anthropic-ai/claude-code`), `codex` (npm `@openai/codex`) and `agy` (its official
 installer), logs each version, and runs `make live` in a job with
-`environment: live-tests`, `contents: read` and a 45-minute timeout. It runs:
+`environment: live-tests`, `contents: read`, a 45-minute timeout and
+`SPANREED_LIVE_REQUIRE=1`. The CLIs are installed unpinned, at their latest
+versions, so a vendor release that breaks the bus shows up here; the cost is that
+whatever they install runs in the step that holds all three keys. Pinning them is
+the owner's call. It runs:
 - in the release workflow, as the `live` job after `check`; `publish` needs both,
   so a failing live test blocks the PyPI upload;
 - by hand, with "Run workflow" (`workflow_dispatch`). The `live-tests`

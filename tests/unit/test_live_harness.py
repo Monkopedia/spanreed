@@ -130,3 +130,29 @@ class TestUsage:
         assert (u.input, u.cached_input, u.output, u.calls) == (2217, 7198, 190, 1)
         assert u.models == {"gemini-test"}
         assert harness.agy_call_usage(b"\xff\xff") is None
+
+
+class TestRequireSwitch:
+    """``SPANREED_LIVE_REQUIRE=1`` (set by the live workflow) turns a missing
+    prerequisite from a skip, which pytest counts as success, into a failure."""
+
+    def test_without_it_a_missing_key_or_cli_skips(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("SPANREED_LIVE_REQUIRE", raising=False)
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        with pytest.raises(pytest.skip.Exception, match="GEMINI_API_KEY is not set"):
+            harness.require_key("GEMINI_API_KEY")
+        with pytest.raises(pytest.skip.Exception, match="not on PATH"):
+            harness.require_cli("spanreed-no-such-cli")
+
+    def test_with_it_a_missing_key_or_cli_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SPANREED_LIVE_REQUIRE", "1")
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        with pytest.raises(pytest.fail.Exception, match="GEMINI_API_KEY is not set"):
+            harness.require_key("GEMINI_API_KEY")
+        with pytest.raises(pytest.fail.Exception, match="SPANREED_LIVE_REQUIRE=1"):
+            harness.require_cli("spanreed-no-such-cli")
+
+    def test_a_present_key_passes_either_way(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SPANREED_LIVE_REQUIRE", "1")
+        monkeypatch.setenv("GEMINI_API_KEY", "x")
+        harness.require_key("GEMINI_API_KEY")

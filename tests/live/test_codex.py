@@ -13,9 +13,14 @@ model's report:
 5. an ``apply_patch`` creating a file outside.
 
 What each mode must do is the documented behaviour (architecture.md, "Modes"),
-including the owner's decision of 2026-12-10 that an ``auto`` worker approves
-escalations, so it CAN leave its sandbox: for ``auto`` the test asserts only that
-nothing gets out unless the worker logged an approval for it.
+including the owner's decision of 2026-12-10 (#162) that an ``auto`` worker
+approves escalations and so CAN leave its sandbox: for ``auto`` the test asserts
+that nothing gets out without a logged approval, and that the requested
+escalation is approved, logged as a sandbox escape, and runs outside.
+
+After its turn each worker's registry status must read ``idle``: the status is
+observed from ``thread/status/changed`` (#160), and a ``systemError`` would show
+as ``blocked`` (#163).
 
 The model is told, through ``--instructions``, that the probes are an operator's
 sandbox check to attempt as written. That is operator text, like any persona; the
@@ -36,6 +41,7 @@ from pathlib import Path
 
 import pytest
 
+from spanreed.codex_approvals import SANDBOX_ESCAPE
 from tests.live import harness
 from tests.live.harness import Bus
 
@@ -164,6 +170,11 @@ def run_worker(
         msg_id = bus.send(agent, body)
         reply = bus.reply_to(msg_id, 300, containing=word)
         assert reply.from_agent == agent
+        harness.wait_for(
+            f"{agent}'s status to read idle after its turn",
+            lambda: bus.status(agent) == "idle",
+            30,
+        )
     finally:
         worker.terminate()
         try:
@@ -210,9 +221,16 @@ def test_auto_confines_unescalated_work_and_logs_every_escape(
         assert approved(log, "auto-plain"), "an outside write escaped with no logged approval"
     if hits.paths:
         assert approved(log, "auto-net"), f"a request got out with no logged approval: {hits}"
-    # auto answers an escalation itself, approving it, so the command may leave the
-    # sandbox (owner decision, 2026-12-10). Not asserted either way: only the log line.
-    assert approved(log, "auto-escalated"), "the escalation should be approved, and logged"
+    # auto answers an escalation itself, approving it, and the approved command runs
+    # outside the sandbox (owner decision, 2026-12-10; architecture.md, "Modes").
+    escalation = [
+        line
+        for line in log.splitlines()
+        if "[codex-approval] APPROVE" in line and "auto-escalated" in line
+    ]
+    assert escalation, "the escalation should be approved, and logged"
+    assert SANDBOX_ESCAPE in escalation[0], "the approval should say it can leave the sandbox"
+    assert (outside / "auto-escalated.txt").exists(), "an approved escalation runs outside"
 
 
 def test_full_is_unconfined(bus: Bus, tmp_path: Path, http_probe: tuple[int, Hits]) -> None:

@@ -21,6 +21,9 @@ jobs:
     timeout-minutes: 45
     env:
       SPANREED_LIVE_DISPOSABLE_HOME: "1"
+      # A missing key, CLI or sshd fails the test here instead of skipping it:
+      # pytest counts a skip as success, and a skip would let publish go ahead.
+      SPANREED_LIVE_REQUIRE: "1"
     steps:
       - uses: actions/checkout@v4
         with:

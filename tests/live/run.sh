@@ -8,7 +8,8 @@
 #   - on a disposable machine (CI), SPANREED_LIVE_DISPOSABLE_HOME=1 runs it
 #     directly;
 #   - anywhere else it runs inside bubblewrap, with a scratch directory mounted
-#     over $HOME and a private tmux socket directory, and refuses without bwrap.
+#     over $HOME and a private tmux socket directory (TMUX_TMPDIR is unset, so
+#     tmux cannot reach a server outside it), and refuses without bwrap.
 #
 # Keys come from the environment (ANTHROPIC_API_KEY, GEMINI_API_KEY,
 # OPENAI_API_KEY); a test whose key or CLI is missing skips and says which.
@@ -70,7 +71,7 @@ hide=""
 set -- bwrap --dev-bind / / --bind "$scratch/home" "$HOME" $hide \
     --bind "$scratch/tmux" "/tmp/tmux-$(id -u)" \
     $(for p in $keep; do printf ' --ro-bind %s %s' "$(readlink -f "$p")" "$p"; done) \
-    --die-with-parent --unsetenv TMUX \
+    --die-with-parent --unsetenv TMUX --unsetenv TMUX_TMPDIR \
     --setenv SPANREED_LIVE_DISPOSABLE_HOME 1 \
     --setenv PATH "$repo/.venv/bin:$PATH" \
     -- "$repo/.venv/bin/python" -m pytest $target "$@"

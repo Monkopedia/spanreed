@@ -25,7 +25,7 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 def disposable_home() -> None:
     """The suite writes to HOME, so it runs only where HOME may be thrown away."""
     if os.environ.get("SPANREED_LIVE_DISPOSABLE_HOME") != "1":
-        pytest.skip(
+        harness.missing(
             "the live suite writes to $HOME (~/.claude, ~/.gemini, ~/.codex, ~/.ssh); run it "
             "with `make live`, which sandboxes HOME, or on a disposable runner with "
             "SPANREED_LIVE_DISPOSABLE_HOME=1"

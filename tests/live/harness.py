@@ -24,7 +24,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import pytest
 
@@ -42,15 +42,27 @@ CODEX_MODEL = os.environ.get("SPANREED_LIVE_CODEX_MODEL", "gpt-6-luna")
 CODEX_EFFORT = os.environ.get("SPANREED_LIVE_CODEX_EFFORT", "low")
 
 
+def missing(reason: str) -> NoReturn:
+    """A prerequisite is missing: skip, or fail when ``SPANREED_LIVE_REQUIRE=1``.
+
+    The live workflow sets it. There a skip would let the release go ahead
+    untested: an empty or renamed secret, or a CLI that did not install, must
+    fail the job, not turn the test into a skip that pytest counts as success.
+    """
+    if os.environ.get("SPANREED_LIVE_REQUIRE") == "1":
+        pytest.fail(f"{reason} (SPANREED_LIVE_REQUIRE=1: a missing prerequisite fails)")
+    pytest.skip(reason)
+
+
 def require_key(name: str) -> None:
     if not os.environ.get(name):
-        pytest.skip(f"{name} is not set: this live test calls the real service and needs it")
+        missing(f"{name} is not set: this live test calls the real service and needs it")
 
 
 def require_cli(name: str) -> str:
     path = shutil.which(name)
     if path is None:
-        pytest.skip(f"`{name}` is not on PATH: this live test drives the real CLI")
+        missing(f"`{name}` is not on PATH: this live test drives the real CLI")
     return path
 
 
@@ -116,6 +128,7 @@ class Tmux:
             capture_output=True,
             text=True,
             check=check,
+            timeout=30,
         )
 
     def new(self, name: str, command: str, cwd: Path, env: dict[str, str]) -> None:
@@ -225,6 +238,9 @@ class Bus:
 
     def agent_live(self, agent_id: str) -> bool:
         return any(a.agent_id == agent_id for a in self.store.list_agents())
+
+    def status(self, agent_id: str) -> str | None:
+        return next((a.status for a in self.store.list_agents() if a.agent_id == agent_id), None)
 
 
 # --------------------------------------------------------------------- artifacts

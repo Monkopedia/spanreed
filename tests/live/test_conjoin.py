@@ -37,7 +37,7 @@ def _sshd() -> str:
     for candidate in (shutil.which("sshd"), "/usr/sbin/sshd", "/usr/bin/sshd"):
         if candidate and os.path.exists(candidate):
             return candidate
-    pytest.skip("sshd is not installed: the conjoin tests ssh to localhost")
+    harness.missing("sshd is not installed: the conjoin tests ssh to localhost")
 
 
 @dataclass
