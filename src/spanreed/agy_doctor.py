@@ -38,6 +38,9 @@ class Check:
     ok: bool
     meaning: str
     output: str = ""
+    warn: bool = False
+    """Printed as WARN and does not fail the doctor: an untested ``agy`` version,
+    which the owner's rule is to check and warn about, never refuse."""
 
 
 class Report:
@@ -47,7 +50,7 @@ class Report:
 
     def add(self, check: Check) -> None:
         self.checks.append(check)
-        mark = "pass" if check.ok else "FAIL"
+        mark = "WARN" if check.warn else "pass" if check.ok else "FAIL"
         self.out.write(f"[{mark}] {check.name}: {check.meaning}\n")
         if check.output and not check.ok:
             for line in check.output.rstrip().splitlines():
@@ -56,7 +59,7 @@ class Report:
 
     @property
     def ok(self) -> bool:
-        return all(c.ok for c in self.checks)
+        return all(c.ok or c.warn for c in self.checks)
 
 
 # ---------------------------------------------------------------- platform checks
@@ -241,7 +244,10 @@ def throwaway_server(
         env = {**os.environ, TOKEN_ENV: token}
         pid, fd = pty.fork()
         if pid == 0:
-            os.execve(agy, [agy, "--log-file", str(log)], env)
+            try:
+                os.execve(agy, [agy, "--log-file", str(log)], env)
+            finally:
+                os._exit(127)  # never return into the doctor in the child
         tail = _Tail(fd)
         threading.Thread(target=tail.drain, daemon=True).start()
         report.out.write(
@@ -378,6 +384,7 @@ def run(
                 "version",
                 v.tested,
                 f"agy {v.version} is tested" if v.tested else (v.warning or "untested"),
+                warn=not v.tested,
             )
         )
         report.add(check_plugin(agy))

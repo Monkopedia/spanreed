@@ -92,8 +92,12 @@ def test_a_report_prints_each_check_and_its_output() -> None:
     out = io.StringIO()
     report = Report(out)
     report.add(agy_doctor.Check("a", True, "fine", "hidden"))
+    report.add(agy_doctor.Check("w", False, "untested", "x", warn=True))
+    assert report.ok
     report.add(agy_doctor.Check("b", False, "broken", "why"))
-    assert out.getvalue() == "[pass] a: fine\n[FAIL] b: broken\n         why\n"
+    assert out.getvalue() == (
+        "[pass] a: fine\n[WARN] w: untested\n         x\n[FAIL] b: broken\n         why\n"
+    )
     assert not report.ok
 
 
@@ -163,6 +167,39 @@ def test_doctor_pid_without_a_session(store: StateStore) -> None:
     report = Report(io.StringIO())
     agy_doctor.running_session(report, store.agy, 2**22 + 3)
     assert not report.ok and report.checks[0].name == "session"
+
+
+def test_an_untested_version_warns_and_does_not_fail(
+    store: StateStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def untested(_path: str) -> VersionCheck:
+        return VersionCheck(
+            "9.9.9", False, "agy 9.9.9 is not a version spanreed was tested against"
+        )
+
+    agy = _fake_agy(tmp_path, [{"name": "spanreed-agy", "enabled": True, "version": "1"}])
+
+    def passing() -> agy_doctor.Check:
+        return agy_doctor.Check("platform", True, "ok")
+
+    def hook_start(_started: float) -> agy_doctor.Check:
+        return agy_doctor.Check("hook_start", True, "ok")
+
+    def no_server(_report: Report, _agy: str) -> None:
+        return None
+
+    def found(_name: str) -> str:
+        return agy
+
+    monkeypatch.setattr(agy_doctor, "check_version", untested)
+    for name in ("check_lock_table", "check_liveness", "check_stat"):
+        monkeypatch.setattr(agy_doctor, name, passing)
+    monkeypatch.setattr(agy_doctor, "check_hook_start", hook_start)
+    monkeypatch.setattr(agy_doctor, "throwaway_server", no_server)
+    out = io.StringIO()
+    assert agy_doctor.run(pid=None, agy_dir=store.agy, out=out, which=found) == 0
+    assert "[WARN] version: agy 9.9.9 is not a version" in out.getvalue()
+    assert "all checks passed" in out.getvalue()
 
 
 def test_doctor_without_agy_still_runs_the_platform_checks(store: StateStore) -> None:
