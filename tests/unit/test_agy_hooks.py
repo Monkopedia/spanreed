@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -511,3 +512,40 @@ class TestShim:
         assert self._run(tmp_path, env) == "{}"
         bus.mail()
         assert self._run(tmp_path, env) == "PY"
+
+
+HOOKS_JSON = SHIM.parent / "hooks.json"
+
+
+def _hook_commands() -> list[str]:
+    events = json.loads(HOOKS_JSON.read_text())["spanreed"]
+    return [hook["command"] for hooks in events.values() for hook in hooks]
+
+
+@pytest.mark.parametrize("command", _hook_commands())
+@pytest.mark.parametrize("shell", ["sh", "dash", "bash", "zsh"])
+def test_every_hook_runs_as_a_child_of_agy(tmp_path: Path, command: str, shell: str) -> None:
+    """agy runs a hook as ``sh -c <command>``, and the hook counts only when its
+    parent is agy (find_session). Ubuntu's dash 0.5.12 forks even for one simple
+    command, so without ``exec`` the parent is that ``sh`` (findings.md, Test 20).
+    The fake ``spanreed`` prints its parent pid, which must be this process's."""
+    # The behaviour below shows the bug only on a forking shell, which this host's
+    # may not be, so the rule is also checked as written.
+    assert command.startswith("exec "), command
+    if shutil.which(shell) is None:
+        pytest.skip(f"no {shell} here")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake = bindir / "spanreed"
+    fake.write_text('#!/bin/sh\nprintf %s "$PPID"\n')
+    fake.chmod(0o755)
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(tmp_path)}
+    done = subprocess.run(
+        [shell, "-c", command],
+        cwd=SHIM.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert done.stdout == str(os.getpid())

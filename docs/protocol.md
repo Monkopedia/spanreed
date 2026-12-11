@@ -377,9 +377,9 @@ write is atomic (temp file, then rename) under `agy/<pid>.lock`.
 so they are not restated here. The doorbell text is for the model to read, and nothing parses
 it.
 
-**Hooks** (built, #140 stage 2). The plugin's `hooks.json` runs `spanreed agy-hook session-start|stop` and, for
-PreInvocation, a POSIX `sh` shim that reads `agy/<pid>.fast` and either prints `{}` or `exec`s
-`spanreed agy-hook pre-invocation` (G16). Each is a single simple command. Each reads `agy`'s hook JSON on stdin and writes `{}` or
+**Hooks** (built, #140 stage 2). The plugin's `hooks.json` runs `exec spanreed agy-hook session-start|stop` and, for
+PreInvocation, `exec ./pre-invocation.sh`, a POSIX `sh` shim that reads `agy/<pid>.fast` and either prints `{}` or `exec`s
+`spanreed agy-hook pre-invocation` (G16). Each command starts with `exec`, so the hook's parent is `agy` whatever `/bin/sh` is. Each reads `agy`'s hook JSON on stdin and writes `{}` or
 `{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}` to stdout. A SessionStart
 that finds no session writes `{"injectSteps": [{"errorMessage": {"userMessage": "..."}}]}`
 instead, a line for the person that the model does not read. `agy` parses that
@@ -596,7 +596,7 @@ Pid 1 is anchored and is recorded as given, but liveness reads the row as stale 
 
 **`getppid()` is not a substitute for the anchor inside a session.** Under a Bash tool the parent is an ephemeral `zsh`, alive for the length of one command, and an entry written that way is not a correct value that decays but *the wrong value at the moment of writing*. Its symptoms are that the agent silently disappears from `list_agents` while running normally, and that identity resolution falls back to the cwd with no warning, because a wrong pid is indistinguishable from an unregistered session. The `_ensure_registered` rows use it anyway, on purpose, because there the id is not known to be ours.
 
-That `getppid()` is no substitute for the anchor applies to the SessionStart hook too, which is where it is least obvious. `hooks.json` declares `"type": "command"`; a shell running a **single simple command** `exec`s it in place rather than forking, which is why `getppid()` there returned the claude process at all. Adding `|| true` to that command line makes the shell fork, and every session from that moment registers a pid that dies with the hook — silently, with nothing failing. Measured in `sh`, `dash`, `bash` and `zsh`.
+That `getppid()` is no substitute for the anchor applies to the SessionStart hook too, which is where it is least obvious. `hooks.json` declares `"type": "command"`; a shell running a **single simple command** `exec`s it in place rather than forking, which is why `getppid()` there returned the claude process at all. Adding `|| true` to that command line makes the shell fork, and every session from that moment registers a pid that dies with the hook — silently, with nothing failing. Measured in `sh`, `dash`, `bash` and `zsh` on Arch Linux. Ubuntu's `dash` 0.5.12 forks even for a single simple command (findings.md, Test 20), so there the claude process is not the parent at all; `$CLAUDE_PID` is why this does not matter for Claude Code's hook.
 
 A redirection (`spanreed session-start 2>/dev/null`) forks **only under bash**; `dash` and `zsh` still exec in place. So how fragile the old behaviour was depended on which shell runs hooks — which this project neither controls nor has measured. **That uncertainty is the argument for the change, not against it:** an invariant that holds or fails depending on the host's `/bin/sh` is not one to build identity on. Reading `$CLAUDE_PID` removes the dependency; **do not reintroduce `getppid()` here on the grounds that it "works".**
 

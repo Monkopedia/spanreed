@@ -1116,3 +1116,28 @@ tokens. The run took 3 min 54 s.
 Not measured: the suite on a GitHub runner (it can run only from `main` or a tag, so after
 merge); Codex's sandbox under Ubuntu's AppArmor user-namespace restriction, which the workflow
 lifts.
+
+## Test 20: the agy hooks on Ubuntu, and a notice the model let pass (2026-12-10)
+
+The first live run on a GitHub runner (Ubuntu, `agy` 1.5.28; run 48690070823) passed every
+test but the agy one. The session registered and its waker probed `agy`, but the
+conversation was never recorded, and the pane showed "spanreed: this session is not on the
+bus". Every point is **measured**.
+
+**`agy` runs a hook as `sh -c <command>`.** A `spanreed` wrapper first on the session's PATH
+recorded its parent's command line: `sh -c spanreed agy-hook session-start`, and
+`sh -c ./pre-invocation.sh`. On kaladin `/bin/sh` is bash, which execs a sole simple command,
+so the hook's parent was `agy` (Test 16). **Ubuntu's `dash` 0.5.12 forks instead**, unlike
+Arch's `dash` 0.5.13: the hook's parent is the `sh`, the parent check rejects it, and every
+event is ignored. With Ubuntu's `dash` bound over `/bin/sh` on kaladin the failure reproduced
+exactly. With each command prefixed by `exec` (`exec spanreed agy-hook ...`,
+`exec ./pre-invocation.sh`) the hooks' parent was `agy` again, under both shells. The plugin's
+MCP server is started directly, not through `sh`: its parent was `agy` under both.
+
+**A mid-turn notice can be seen and passed over.** With the hooks fixed, Gemini 3.6 Flash (low)
+ran the `sleep 20` as a background task and polled it. The notice was announced at a later
+call of the turn and committed, but in 2 of 3 local runs the model then said "done" without
+calling `recv_messages`, so the mail went unanswered. Once announced, nothing re-announces it.
+The live test's prompt now tells the agent to read and act on mail that arrives during the
+task; with that and the `exec` fix, the test passed 3 of 3 times under Ubuntu's `dash`, about
+30 s each.

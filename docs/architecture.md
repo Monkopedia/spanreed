@@ -756,8 +756,11 @@ Spanreed ships a native `agy` plugin in this repository, `plugins/spanreed-agy/`
 own `~/.gemini/config/hooks.json` and `mcp_config.json` are not edited. A plugin's hooks and MCP
 server load and run (measured, from a workspace plugin).
 
-Each hook runs one simple command (`spanreed agy-hook <event>`), so `sh -c` execs it rather than
-forking, the same rule as the Claude plugin's hook. Each hook first finds its session: the
+`agy` runs each hook as `sh -c <command>`. Each command is `exec spanreed agy-hook <event>` (or
+`exec ./pre-invocation.sh`), so the hook replaces that shell and its parent is `agy`. The `exec`
+is required: a shell may fork even for one simple command (Ubuntu's `dash` 0.5.12 does), and
+then the hook's parent is the shell and the parent check below fails, so every event is
+ignored (findings.md, Test 20). Each hook first finds its session: the
 `SPANREED_AGY_SESSION` pid must have a session record, and the hook's parent must be that pid. A
 hook's parent is the `agy` process (measured). The parent check matters because the variable is
 inherited: a plain `agy` started from a shell inside a launched session would otherwise be taken
