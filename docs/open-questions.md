@@ -85,10 +85,11 @@ Things still to test, design, or decide.
   `excludeSlashTmp: false`, `excludeTmpdirEnvVar: false`). spanreed sends neither flag, so a
   confined worker can write `/tmp` and `$TMPDIR` as well as `--cwd`. Setting them could break
   tools that need a temp directory.
-- **A Codex thread in `systemError`** (raised 2026-12-10 by the review of #160; **decided** by the owner 2026-12-10,
-  [#162 comment](https://github.com/Monkopedia/spanreed/pull/162#issuecomment-7605646031): option (b), map
-  it to `blocked` on the bus with the reason, and the worker stays up. That is implemented in #163.
-  Until it lands, the code here still logs `systemError` as unmapped and ignores it.) The
+- **A Codex thread in `systemError`** (raised 2026-12-10 by the review of #160; **decided** by the
+  owner 2026-12-10, option (b), [#162 comment](https://github.com/Monkopedia/spanreed/pull/162#issuecomment-7605646031):
+  show `blocked` with the reason, and keep the worker running; implemented in #163. See
+  architecture.md, "Two
+  properties a Claude session does not have"). The
   worker maps only `active` and `idle`. A `thread/status/changed` with `{"type": "systemError"}` is
   logged `(unmapped)` and ignored, so the registry goes on showing `idle` or `working` for a thread
   that has failed. Whether that is fine is not known: what app-server does with the thread next, and

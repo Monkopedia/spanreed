@@ -989,12 +989,113 @@ class TestIdleRead:
     ) -> None:
         stub, worker = make_worker()
         assert stub.wait_for(lambda: stub.conn is not None)
-        stub.notify(THREAD_STATUS_CHANGED, {"status": {"type": "systemError"}})
+        stub.notify(THREAD_STATUS_CHANGED, {"status": {"type": "notLoaded"}})
         stub.notify(THREAD_STATUS_CHANGED, {"status": {"activeFlags": []}})
         worker.poll_once()
         entry = next(a for a in store.list_agents() if a.agent_id == worker.config.agent_id)
         assert entry.status == "idle", "an unknown value must not move the registry"
         assert log_of(worker).count("unmapped") == 2
+
+    def test_system_error_is_blocked_with_the_reason_and_the_worker_stays_up(
+        self, make_worker: MakeWorker, store: StateStore
+    ) -> None:
+        """Owner decision 2026-12-10 (#162): systemError shows on the bus as
+        blocked, with the reason, and the worker keeps running."""
+        stub, worker = make_worker()
+        assert stub.wait_for(lambda: stub.conn is not None)
+
+        def entry() -> Any:
+            return next(a for a in store.list_agents() if a.agent_id == worker.config.agent_id)
+
+        stub.notify(THREAD_STATUS_CHANGED, {"threadId": "t", "status": {"type": "systemError"}})
+        worker.poll_once()
+        assert entry().status == "blocked"
+        assert entry().focus is not None
+        assert "systemError" in entry().focus
+        assert "still running" in entry().focus
+        assert "bus status blocked" in log_of(worker)
+        # Still up: the next poll runs, and the next transition clears both.
+        stub.notify(THREAD_STATUS_CHANGED, {"threadId": "t", "status": {"type": "idle"}})
+        assert worker.poll_once() == 0
+        assert entry().status == "idle"
+        assert entry().focus is None
+        assert "cleared the reason" in log_of(worker)
+
+    def test_a_turn_after_system_error_clears_the_reason(
+        self, make_worker: MakeWorker, store: StateStore
+    ) -> None:
+        """The per-turn floor is a transition too, so it must not leave a stale
+        reason beside a working or idle status."""
+        stub, worker = make_worker()
+        assert stub.wait_for(lambda: stub.conn is not None)
+        stub.notify(THREAD_STATUS_CHANGED, {"status": {"type": "systemError"}})
+        worker.poll_once()
+        store.send_message(from_agent=SENDER, to_agent=worker.config.agent_id, body="hi")
+        assert worker.poll_once() == 1
+        e = next(a for a in store.list_agents() if a.agent_id == worker.config.agent_id)
+        assert e.status == "idle"
+        assert e.focus is None
+
+    def test_a_system_error_during_a_turn_survives_the_end_of_turn_floor(
+        self, make_worker: MakeWorker, store: StateStore
+    ) -> None:
+        """A thread most likely fails mid-turn. The end-of-turn idle is a floor,
+        not an observation, so it must not wipe an observed blocked (review of
+        #163, reproduced with this stub before the fix)."""
+
+        def fails_mid_turn(stub: StubServer, msg: dict[str, Any]) -> None:
+            stub.notify(THREAD_STATUS_CHANGED, {"status": {"type": "systemError"}})
+            stub.notify(AGENT_MESSAGE_DELTA, {"delta": "partial"})
+            stub.notify("turn/completed", {})
+
+        stub, worker = make_worker(app_server(fails_mid_turn))
+        assert stub.wait_for(lambda: stub.conn is not None)
+        store.send_message(from_agent=SENDER, to_agent=worker.config.agent_id, body="hi")
+        assert worker.poll_once() == 1
+        e = next(a for a in store.list_agents() if a.agent_id == worker.config.agent_id)
+        assert e.status == "blocked"
+        assert e.focus is not None and "systemError" in e.focus
+        assert "leaving blocked" in log_of(worker)
+
+    def test_clearing_the_reason_leaves_a_focus_written_since_alone(
+        self, make_worker: MakeWorker, store: StateStore
+    ) -> None:
+        stub, worker = make_worker()
+        assert stub.wait_for(lambda: stub.conn is not None)
+        stub.notify(THREAD_STATUS_CHANGED, {"status": {"type": "systemError"}})
+        worker.poll_once()
+        store.set_focus(worker.config.agent_id, "written by someone after the error")
+        stub.notify(THREAD_STATUS_CHANGED, {"status": {"type": "idle"}})
+        worker.poll_once()
+        e = next(a for a in store.list_agents() if a.agent_id == worker.config.agent_id)
+        assert e.status == "idle"
+        assert e.focus == "written by someone after the error"
+
+    def test_a_restarted_worker_clears_its_predecessors_reason(
+        self, make_worker: MakeWorker, store: StateStore
+    ) -> None:
+        """A crashed worker never deregisters, and registration keeps focus, so
+        its reason would outlive it. Seeded as a stale row from a dead pid."""
+        store.register_agent(
+            name="reviewer", working_dir="/w", pid=2**22 + 12345, agent_id="agent-reviewer"
+        )
+        store.set_focus("agent-reviewer", "BLOCKED: Codex reported systemError for thread t.")
+        _stub, worker = make_worker()
+        assert worker.config.agent_id == "agent-reviewer"
+        e = next(a for a in store.list_agents() if a.agent_id == worker.config.agent_id)
+        assert e.focus is None
+        assert "left by a previous run" in log_of(worker)
+
+    def test_a_focus_the_worker_did_not_set_is_left_alone(
+        self, make_worker: MakeWorker, store: StateStore
+    ) -> None:
+        stub, worker = make_worker()
+        assert stub.wait_for(lambda: stub.conn is not None)
+        store.set_focus(worker.config.agent_id, "set by someone else")
+        stub.notify(THREAD_STATUS_CHANGED, {"status": {"type": "active", "activeFlags": []}})
+        worker.poll_once()
+        e = next(a for a in store.list_agents() if a.agent_id == worker.config.agent_id)
+        assert e.focus == "set by someone else"
 
     def test_rate_limits_between_turns_are_consumed_and_logged(
         self, make_worker: MakeWorker
