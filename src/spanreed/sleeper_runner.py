@@ -373,7 +373,9 @@ def record_activity(store: StateStore, name: str, hook: dict[str, object]) -> No
         if fields.get("status") not in (None, "running"):
             continue
         command = fields.get("command")
-        if fields.get("type") == "shell" and command == INBOX_MONITOR_COMMAND:
+        if command == INBOX_MONITOR_COMMAND:
+            # spanreed's own inbox Monitor, known by its command alone: Claude Code
+            # has reported its type as "shell" (2.1.283) and as "monitor" (2.1.335).
             continue
         label = command if isinstance(command, str) else fields.get("agent_type")
         busy.append(f"{fields.get('type', 'task')} {label or fields.get('id', '?')}")

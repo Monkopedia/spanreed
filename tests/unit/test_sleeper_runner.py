@@ -793,13 +793,37 @@ class TestRecordActivity:
             "shell tail -f x.log",
         ]
 
-    def test_only_the_inbox_monitor_running_is_idle(self, nap: StateStore) -> None:
-        tasks = [{"type": "shell", "status": "running", "command": "spanreed inbox-watch"}]
+    @pytest.mark.parametrize("kind", ["shell", "monitor"])
+    def test_only_the_inbox_monitor_running_is_idle(self, nap: StateStore, kind: str) -> None:
+        """Claude Code 2.1.283 reported Monitors as type "shell" (findings Test 13);
+        2.1.335 reports them as type "monitor" (#165). Either way it is ours."""
+        tasks = [{"type": kind, "status": "running", "command": "spanreed inbox-watch"}]
         sleeper_runner.record_activity(
             nap, "nap", {"hook_event_name": "Stop", "background_tasks": tasks}
         )
         activity = nap.sleepers.read_activity("nap")
         assert activity is not None and activity.busy == []
+
+    def test_other_monitors_still_count_as_busy(self, nap: StateStore) -> None:
+        tasks = [
+            {"id": "1", "type": "monitor", "status": "running", "command": "spanreed inbox-watch"},
+            {"id": "2", "type": "monitor", "status": "running", "command": "tail -f build.log"},
+            {
+                "id": "3",
+                "type": "monitor",
+                "status": "running",
+                "command": "spanreed inbox-watch -v",
+            },
+        ]
+        sleeper_runner.record_activity(
+            nap, "nap", {"hook_event_name": "Stop", "background_tasks": tasks}
+        )
+        activity = nap.sleepers.read_activity("nap")
+        assert activity is not None
+        assert activity.busy == [
+            "monitor tail -f build.log",
+            "monitor spanreed inbox-watch -v",
+        ]
 
     def test_a_nested_claudes_hooks_are_ignored(self, nap: StateStore) -> None:
         """Review of #91: a `claude -p` the sleeper starts inherits SPANREED_SLEEPER and

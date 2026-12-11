@@ -1717,9 +1717,10 @@ else does. **The source is the `Stop` hook's `background_tasks`** (measured, fin
 Monitor and subagent. The runner records it with the `Stop` activity, and the
 idle check reads the last one. Two details:
 
-- **Monitors appear as `type: "shell"`**, so the inbox Monitor is excluded by
-  `command == "spanreed inbox-watch"`, not by type. Any other Monitor counts as
-  busy.
+- **The inbox Monitor is excluded by `command == "spanreed inbox-watch"` alone,
+  never by type.** Claude Code has changed the type it reports for Monitors:
+  `"shell"` in 2.1.283 (Test 11, Test 13), `"monitor"` in 2.1.335 (live suite, #164; #165). Any
+  other Monitor or task counts as busy, whatever its type.
 - **The snapshot is as of the last `Stop`.** Work that ends without starting a
   turn leaves it out of date, so it errs toward busy, never toward sleeping. Most
   background shells do start a turn when they finish (Test 11), which refreshes it.
