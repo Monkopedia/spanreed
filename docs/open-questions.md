@@ -583,10 +583,15 @@ acceptance test). Each entry keeps its reasoning and alternatives as the record 
     holds unread announced mail, so it does not wait for the person's next prompt. Costs rings
     that may repeat into a model that keeps ignoring them, so it needs a bound.
 
-- **G20. A lock reader for macOS.** *Open* (first macOS run, [findings.md, Test 21](findings.md#test-21-the-first-agy-run-on-a-macos-runner-2026-12-11)).
+- **G20. A lock reader for macOS.** *Decided by the owner ([#171](https://github.com/Monkopedia/spanreed/issues/171)): `F_GETLK` plus `lsof`'s openers*.
+  The lock is `agy`'s when `F_GETLK` says it is held and `agy` is the one process with the file
+  open; another opener as well fails safe to `blind` (architecture.md, "Linux and macOS";
+  measured in [findings.md, Test 22](findings.md#test-22-fcntlfgetlk-on-agys-presence-lock-on-macos-2026-12-11)).
+  A `macos-agy` run confirms it before the release. Raised by the first macOS run
+  ([findings.md, Test 21](findings.md#test-21-the-first-agy-run-on-a-macos-runner-2026-12-11)).
   Darwin's `lsof` does not report `flock` locks, so the designed `lock_table` reader cannot
-  answer. Every Mac launch is wake `off`, with the hooks' conversation-id fallback, so mail
-  waits for the person's next prompt and is never rung. Options:
+  answer. Every Mac launch was wake `off`, with the hooks' conversation-id fallback, so mail
+  waited for the person's next prompt and was never rung. Options:
   - **Accept it.** macOS sessions get hook delivery only, as designed for an unreadable lock
     table; the doctor's `lock_table` fails there by name.
   - **`fcntl(F_GETLK)` plus `lsof` openers.** Without taking a lock, `F_GETLK` asks whether a
@@ -594,7 +599,7 @@ acceptance test). Each entry keeps its reasoning and alternatives as the record 
     says "held" but not by whom; `lsof -F pfn` names the processes that have the file open.
     Held, with `agy` as the only opener, would read as held by `agy`. Another process with the
     file open would make it ambiguous, which reads as unreadable. The next macOS run measures
-    the `F_GETLK` half (`agy-platform.txt`).
+    the `F_GETLK` half (`agy-platform.txt`). *(Chosen.)*
   - **Ask `agy`.** Some undocumented `agy` API might report its open conversation directly;
     none is known.
 

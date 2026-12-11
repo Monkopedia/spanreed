@@ -389,10 +389,7 @@ def run(
 ) -> int:
     report = Report(out or sys.stdout)
     started = time.monotonic() if started is None else started
-    report.out.write(
-        f"spanreed agy --doctor ({agy_platform.current_platform()}; macOS forms are designed, "
-        f"not measured)\n"
-    )
+    report.out.write(f"spanreed agy --doctor ({agy_platform.current_platform()})\n")
     agy = which("agy")
     if agy is None:
         report.add(Check("agy", False, "agy is not on PATH"))
