@@ -171,7 +171,8 @@ published. A hand dispatch is not a call, so it does not show this.
 failing checks or failing live tests therefore never reaches PyPI, and neither the
 checks nor the live tests run with the ability to mint a PyPI token.
 `github-release` runs after `publish` succeeds and creates the tag's GitHub
-release with `gh release create`, titled with the tag. Its notes are the
+release with `gh release create`, titled with the tag; a re-run finds that
+release and replaces its notes with `gh release edit` instead of failing. Its notes are the
 version's `## X.Y.Z` section of `CHANGELOG.md`, up to the next `## ` heading,
 taken by `scripts/release_notes.py`, which fails if there is no such section.
 It is the only job with `contents: write`, and it holds no PyPI credentials.
