@@ -156,7 +156,7 @@ plugin version and reports "up to date" — it never re-pulls the plugin files.
 A unit test (`test_plugin_version_matches_pyproject`) and the release workflow
 both assert these match, so a half-bump fails `make check` / the tagged build.
 
-The release workflow has three jobs. `check` runs the version-sync assertion and
+The release workflow has four jobs. `check` runs the version-sync assertion and
 the same checks as CI (`ruff format --check`, `ruff check`, `pyright`, `pytest`)
 with read-only permissions. `live` runs the live suite (see "Live tests") after
 `check`, with read-only permissions and the `live-tests` environment's keys. The
@@ -170,16 +170,25 @@ published. A hand dispatch is not a call, so it does not show this.
 `id-token: write` permission it uses to build and publish. A tag on a commit with
 failing checks or failing live tests therefore never reaches PyPI, and neither the
 checks nor the live tests run with the ability to mint a PyPI token.
+`github-release` runs after `publish` succeeds and creates the tag's GitHub
+release with `gh release create`, titled with the tag; a re-run finds that
+release and replaces its notes with `gh release edit` instead of failing. Its notes are the
+version's `## X.Y.Z` section of `CHANGELOG.md`, up to the next `## ` heading,
+taken by `scripts/release_notes.py`, which fails if there is no such section.
+It is the only job with `contents: write`, and it holds no PyPI credentials.
+A unit test (`test_real_changelog_has_current_version`) asserts `CHANGELOG.md`
+has a section for the pyproject version, so a tag without one fails in `check`,
+before anything publishes. 0.5.0 and earlier have no GitHub release page.
 
 To cut a release:
 
 ```bash
-# bump all THREE versions to the new X.Y.Z
+# bump all THREE versions to the new X.Y.Z, and add its "## X.Y.Z" CHANGELOG.md section
 uv lock                      # refresh the lockfile
 make check                   # version-sync test must pass
 git commit -am "release X.Y.Z"
 git tag vX.Y.Z
-git push origin main && git push origin vX.Y.Z   # tag push triggers PyPI publish
+git push origin main && git push origin vX.Y.Z   # tag push triggers PyPI publish, then the GitHub release
 ```
 
 Then on each consuming machine: `/plugin update spanreed` inside Claude (picks up

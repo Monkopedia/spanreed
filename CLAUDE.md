@@ -56,6 +56,7 @@ For dev install of the plugin: `make install-plugin` (adds this checkout as the 
 ```
 src/spanreed/      Python package (MCP server, store, CLI)
 tests/             pytest tests (unit/, integration/)
+scripts/           release tooling run by CI (not shipped in the package)
 plugins/spanreed/  the real Claude Code plugin
 experiments/       validation scaffolds from the design phase (kept for reference)
 docs/              architecture, protocol, findings, open questions
