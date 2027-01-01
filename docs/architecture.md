@@ -1492,6 +1492,15 @@ told the session cannot be woken until the peer updates.
 | a launch platform check cannot answer, or the lock self-test fails (see "Linux and macOS") | `off`; the note names the check | shown at the next turn |
 
 The waker logs every ring, probe result and state change to `agy/<pid>.log`, never the token.
+It does not log a condition again on each cycle it lasts, because the log is kept and a session
+can stay open for days. A failing status read is logged when it starts, when the kind of failure
+changes, and when it recovers; the last two say how many reads had failed and how long ago the
+first was. The kind is the HTTP status and Connect `code`, the unknown `runState`, or the
+transport error, not the message, which carries a per-request error ID. The `blind` line is
+repeated on the same terms. Each line written has the full text, and the row's note always has the
+latest. With no recovery line, the read was still failing at the last cycle that made one. The
+minutes in a `stalled` note go to the registry row only: the log has the line that started it, and
+the line for the next state carries the last count.
 Anything it did not expect is logged with its traceback, and the waker sets `off` and exits. `agy`
 keeps running without the wake, and the bus says so.
 

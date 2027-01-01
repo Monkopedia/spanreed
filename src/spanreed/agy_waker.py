@@ -73,6 +73,8 @@ class Reads:
     marker_found: bool = True
     run_state: str | None = None
     status_reason: str | None = None
+    status_kind: str | None = None
+    """``status_reason`` without what differs on every read (an error id)."""
     blind: list[str] = field(default_factory=lambda: list[str]())
 
 
@@ -140,8 +142,14 @@ class Waker:
         self.failed_blind_ring: tuple[str | None] | None = None
         """The marker a failed blind ring was sent at, counted at the next record write."""
         self.last_row: AgyRow | None = None
+        self.last_logged: tuple[str, str | None] | None = None
+        """The wake and the log key of the last ``wake`` line (:meth:`_log_key`)."""
         self.last_status: str | None = None
         self.last_ring_result = ""
+        self.status_failing: str | None = None
+        """The kind of failure the status read last had; ``None`` while it works."""
+        self.status_failures = 0
+        self.status_failing_since = 0.0
         self.cycle_started: float | None = None
 
     # ------------------------------------------------------------ logging
@@ -166,12 +174,54 @@ class Waker:
             return None
         return record
 
-    def _publish(self, wake: str, note: str | None) -> None:
+    def _publish(self, wake: str, note: str | None, log_key: str | None = None) -> None:
+        """Write the row when it changes, and log when the wake or ``log_key`` (the
+        note, if not given) does."""
         row = AgyRow(wake=wake, note=note)
-        if row != self.last_row:
+        was = self.last_row
+        if row != was:
             self.store.set_agy_wake(self.agent_id, self.pid, self.pid_start, row)
-            self.log(f"wake {wake}" + (f": {note}" if note else ""))
             self.last_row = row
+        logged = (wake, note if log_key is None else log_key)
+        if logged != self.last_logged:
+            ended = f" (was stalled: {was.note})" if was and was.wake == "stalled" else ""
+            self.log(f"wake {wake}" + (f": {note}" if note else "") + ended)
+            self.last_logged = logged
+
+    @staticmethod
+    def _log_key(wake: str, note: str | None, reads: Reads) -> str | None:
+        """The note without the parts that change while the state does not (#180): the
+        minutes of a stall, and the error id in a failed status read."""
+        if wake == "stalled":
+            return ""
+        if wake == "blind" and reads.status_kind is not None:
+            return "; ".join(
+                reads.status_kind if b == reads.status_reason else b for b in reads.blind
+            )
+        return note
+
+    def _log_status_read(self, reads: Reads) -> None:
+        """Log a failing status read when it starts, when the kind of failure changes
+        and when it recovers, not each cycle (#180): the log is kept, and a session can
+        sit in ``blind`` for days."""
+        reason, state = reads.status_reason, reads.run_state
+        if reason is None:
+            if self.status_failing is not None:
+                self.log(f"status read recovered: {state}, after {self._status_failed_for()}")
+            self.status_failing = None
+            self.status_failures = 0
+            return
+        if self.status_failing is None:
+            self.status_failing_since = self._mono()
+            self.log(reason)
+        elif reads.status_kind != self.status_failing:
+            self.log(f"{reason} (changed, after {self._status_failed_for()})")
+        self.status_failing = reads.status_kind
+        self.status_failures += 1
+
+    def _status_failed_for(self) -> str:
+        seconds = int(self._mono() - self.status_failing_since)
+        return f"{self.status_failures} failed read(s), the first {seconds} s ago"
 
     # ------------------------------------------------------------ launch
 
@@ -264,8 +314,9 @@ class Waker:
                     if state is not None
                     else f"status unreadable: {reply.describe()}"
                 )
+                reads.status_kind = f"runState {state!r}" if state is not None else reply.kind()
                 reads.blind.append(reads.status_reason)
-                self.log(reads.status_reason)
+            self._log_status_read(reads)
         return reads
 
     def cycle(self) -> bool:
@@ -366,7 +417,7 @@ class Waker:
                 self._publish("blind", "record lock held")
             return True
         self.lock_misses = 0
-        self._publish(plan.wake, plan.note)
+        self._publish(plan.wake, plan.note, self._log_key(plan.wake, plan.note, reads))
         if plan.wake != "blind" and reads.run_state is not None:
             status = agy_api.RUN_STATES[reads.run_state]
             if status != self.last_status:

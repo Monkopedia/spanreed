@@ -8,6 +8,7 @@ clock. The real readers are tested in ``test_agy_platform.py`` and ``test_agy_ap
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from collections.abc import Callable
@@ -244,8 +245,6 @@ class TestLaunch:
         assert rec.lock_table == "unavailable: the reader did not see the test child's lock"
 
     def test_the_log_has_no_token(self, store: StateStore, tmp_path: Path) -> None:
-        import io
-
         rig = Rig(store, tmp_path)
         log = io.StringIO()
         rig.waker._log = log  # pyright: ignore[reportPrivateUsage]
@@ -257,6 +256,134 @@ class TestLaunch:
         assert token and token not in log.getvalue()
         assert "probe heartbeat: pass" in log.getvalue() and "rang" in log.getvalue()
         assert "SECRET BODY" not in log.getvalue()
+
+
+# ---------------------------------------------------------------- the log
+
+
+class TestLog:
+    """A condition that lasts is not logged again on each cycle (#180)."""
+
+    @pytest.fixture
+    def log(self, live: Rig) -> io.StringIO:
+        log = io.StringIO()
+        live.waker._log = log  # pyright: ignore[reportPrivateUsage]
+        return log
+
+    @staticmethod
+    def texts(log: io.StringIO) -> list[str]:
+        return [line.split(" ", 1)[1] for line in log.getvalue().splitlines()]
+
+    def test_a_failing_status_read_is_logged_once_and_its_recovery_counted(
+        self, live: Rig, log: io.StringIO
+    ) -> None:
+        live.server.status_reply = agy_api.Reply(500, None, "internal")
+        for _ in range(50):
+            live.cycle()
+        failing = "status unreadable: HTTP 500 internal"
+        assert self.texts(log) == [failing, f"wake blind: {failing}"]
+        live.server.status_reply = None
+        for _ in range(3):
+            live.cycle()
+        assert self.texts(log)[2:] == [
+            "status read recovered: RUN_STATE_IDLE, after 50 failed read(s), the first 100 s ago",
+            "wake on",
+        ]
+
+    def test_a_changed_status_error_is_logged(self, live: Rig, log: io.StringIO) -> None:
+        live.server.status_reply = agy_api.Reply(500, None, "internal")
+        for _ in range(3):
+            live.cycle()
+        live.server.status_reply = None
+        live.server.run_state = "RUN_STATE_NEW"
+        for _ in range(3):
+            live.cycle()
+        reads = [t for t in self.texts(log) if t.startswith("status")]
+        assert reads == [
+            "status unreadable: HTTP 500 internal",
+            "status unreadable: runState 'RUN_STATE_NEW' (changed, after 3 failed read(s), the first 6 s ago)",
+        ]
+        live.server.run_state = "RUN_STATE_IDLE"
+        live.cycle()
+        assert any("after 6 failed read(s), the first 12 s ago" in t for t in self.texts(log))
+
+    @staticmethod
+    def rpc_error(n: int, status: int = 500, code: str = "internal") -> agy_api.Reply:
+        return _json(status, {"code": code, "message": f"RPC error (error ID: {n:08x})"})
+
+    def test_an_error_id_that_differs_on_every_read_is_not_a_change(
+        self, live: Rig, log: io.StringIO
+    ) -> None:
+        for n in range(50):
+            live.server.status_reply = self.rpc_error(n)
+            live.cycle()
+        first = f"status unreadable: {self.rpc_error(0).describe()}"
+        assert self.texts(log) == [first, f"wake blind: {first}"]
+        assert "00000031" in (live.row()[1] or "")  # the row has the latest text
+
+    def test_another_kind_of_failure_is_logged_on_both_lines(
+        self, live: Rig, log: io.StringIO
+    ) -> None:
+        kinds: list[Callable[[int], agy_api.Reply]] = [
+            self.rpc_error,
+            lambda n: self.rpc_error(n, code="unavailable"),
+            lambda n: self.rpc_error(n, status=503, code="unavailable"),
+            lambda _n: agy_api.Reply(0, None, "TimeoutError"),
+            lambda _n: agy_api.Reply(0, None, "ConnectionRefusedError"),
+        ]
+        for i, kind in enumerate(kinds):
+            for n in range(5):
+                live.server.status_reply = kind(10 * i + n)
+                live.cycle()
+        texts = self.texts(log)
+        assert len([t for t in texts if t.startswith("status unreadable")]) == len(kinds)
+        assert len([t for t in texts if t.startswith("wake blind")]) == len(kinds)
+        assert len(texts) == 2 * len(kinds)
+
+    def test_another_blind_reason_is_logged_while_the_error_id_varies(
+        self, live: Rig, log: io.StringIO
+    ) -> None:
+        for n in range(15):
+            live.held = None if 5 <= n < 10 else {CONV}
+            live.server.status_reply = self.rpc_error(n)
+            live.cycle()
+        wakes = [t for t in self.texts(log) if t.startswith("wake")]
+        assert ["presence lock unreadable" in t for t in wakes] == [False, True, False]
+
+    def test_a_second_failure_after_a_recovery_is_logged_again(
+        self, live: Rig, log: io.StringIO
+    ) -> None:
+        for _ in range(2):
+            live.server.status_reply = agy_api.Reply(500, None, "internal")
+            live.cycle()
+            live.cycle()
+            live.server.status_reply = None
+            live.cycle()
+        reads = [t for t in self.texts(log) if t.startswith("status")]
+        assert (
+            reads
+            == [
+                "status unreadable: HTTP 500 internal",
+                "status read recovered: RUN_STATE_IDLE, after 2 failed read(s), the first 4 s ago",
+            ]
+            * 2
+        )
+
+    def test_a_stalled_turn_is_logged_once_while_the_row_counts_minutes(
+        self, live: Rig, log: io.StringIO
+    ) -> None:
+        live.server.run_state = "RUN_STATE_RUNNING"
+        live.mail()
+        for _ in range(21):
+            live.cycle(60.0)
+        assert live.row()[:2] == ("stalled", "turn running for 20 min with mail waiting")
+        assert self.texts(log) == ["wake stalled: turn running for 10 min with mail waiting"]
+        m = live.mail()
+        live.commit(m)
+        live.cycle()
+        assert self.texts(log)[1:] == [
+            "wake on (was stalled: turn running for 20 min with mail waiting)"
+        ]
 
 
 # ---------------------------------------------------------------- the cycle
