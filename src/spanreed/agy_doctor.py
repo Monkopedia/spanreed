@@ -30,8 +30,11 @@ from spanreed.agy_record import AgyDir
 
 PLUGIN_NAME = "spanreed-agy"
 PLUGIN_INSTALL = "agy plugin install spanreed/plugins/spanreed-agy"
-"""The README's command, run from the clone's parent. It also replaces an installed
-copy (findings.md, Test 24)."""
+"""The README's command. It also replaces an installed copy (findings.md, Test 24)."""
+PLUGIN_CHECKOUT = "git -C spanreed fetch --tags && git -C spanreed checkout v{version}"
+"""The README's command too. An older clone does not have the new tag until the fetch."""
+CLONE_PARENT = "from the folder that holds your `spanreed` clone (not inside it)"
+"""Where both must run: their paths start with ``spanreed``."""
 LOG_PORT = re.compile(r"listening on random port at (\d+) for HTTP\b")
 
 
@@ -195,7 +198,8 @@ def plugin_version_check(plugin: object, package: str) -> Check:
             False,
             f"{PLUGIN_NAME} {plugin or '(no version)'} is installed and enabled, but this "
             f"spanreed-bus is {package}, not a release, so the two cannot be compared; "
-            f"install the plugin from the same checkout as the package: `{PLUGIN_INSTALL}`",
+            f"install the plugin from the clone the package was built from. Run this "
+            f"{CLONE_PARENT}: `{PLUGIN_INSTALL}`",
             warn=True,
         )
     if have is None:
@@ -214,8 +218,9 @@ def plugin_version_check(plugin: object, package: str) -> Check:
     return Check(
         "plugin",
         False,
-        f"{found}. To update the plugin, check out tag v{package} in your clone of "
-        f"spanreed, then run `{PLUGIN_INSTALL}`: it replaces the installed copy",
+        f"{found}. To update the plugin, run this {CLONE_PARENT}: "
+        f"`{PLUGIN_CHECKOUT.format(version=package)} && {PLUGIN_INSTALL}`. "
+        f"It replaces the installed copy",
         warn=True,
     )
 

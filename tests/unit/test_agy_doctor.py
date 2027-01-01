@@ -62,17 +62,26 @@ class TestPlugin:
         report = Report(out)
         report.add(agy_doctor.check_plugin(_fake_agy(tmp_path, [entry])))
         assert report.ok and out.getvalue().startswith("[WARN] plugin: ")
-        assert says in out.getvalue() and "v0.10.0" in out.getvalue()
-        assert "`agy plugin install spanreed/plugins/spanreed-agy`" in out.getvalue()
+        assert says in out.getvalue()
+        assert (
+            "run this from the folder that holds your `spanreed` clone (not inside it): "
+            "`git -C spanreed fetch --tags && git -C spanreed checkout v0.10.0 && "
+            "agy plugin install spanreed/plugins/spanreed-agy`"
+        ) in out.getvalue()
 
     def test_a_package_that_is_not_a_release_warns(self) -> None:
         check = agy_doctor.plugin_version_check("0.5.0", "0.0.0+unknown")
         assert check.warn and "0.0.0+unknown, not a release" in check.meaning
-        assert "tag" not in check.meaning  # there is no such tag to check out
+        assert "checkout" not in check.meaning  # there is no such tag to check out
+        assert (
+            "Run this from the folder that holds your `spanreed` clone (not inside it): "
+            "`agy plugin install spanreed/plugins/spanreed-agy`"
+        ) in check.meaning
 
-    def test_the_fix_is_the_readmes_command(self) -> None:
-        readme = Path(__file__).parents[2] / "README.md"
-        assert agy_doctor.PLUGIN_INSTALL in readme.read_text().splitlines()
+    def test_the_fix_is_the_readmes_commands(self) -> None:
+        readme = (Path(__file__).parents[2] / "README.md").read_text()
+        assert agy_doctor.PLUGIN_INSTALL in readme.splitlines()
+        assert agy_doctor.PLUGIN_CHECKOUT.format(version="X.Y.Z") in readme
 
     def test_disabled(self, tmp_path: Path) -> None:
         agy = _fake_agy(tmp_path, [{"name": "spanreed-agy", "enabled": False}])

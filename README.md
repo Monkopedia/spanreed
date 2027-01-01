@@ -282,7 +282,8 @@ agy plugin install spanreed/plugins/spanreed-agy
 
 `uv tool upgrade spanreed-bus` does not touch the plugin: `agy` keeps its own copy. After
 an upgrade, update the clone to the same release and install again, which replaces the
-copy; the doctor below warns while the two versions differ:
+copy; the doctor below warns while the two versions differ. Run these from the folder that
+holds the clone, as above:
 
 ```bash
 git -C spanreed fetch --tags && git -C spanreed checkout vX.Y.Z   # the spanreed-bus version `uv tool list` shows
