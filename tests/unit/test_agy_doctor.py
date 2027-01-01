@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from spanreed import agy_doctor, agy_platform, cli
+from spanreed import __version__, agy_doctor, agy_platform, cli
 from spanreed.agy_doctor import Report
 from spanreed.agy_launcher import VersionCheck, prepare
 from spanreed.store import StateStore
@@ -33,9 +33,55 @@ def _fake_agy(tmp_path: Path, plugins: object) -> str:
 
 class TestPlugin:
     def test_installed_and_enabled(self, tmp_path: Path) -> None:
-        agy = _fake_agy(tmp_path, [{"name": "spanreed-agy", "enabled": True, "version": "1"}])
+        agy = _fake_agy(
+            tmp_path, [{"name": "spanreed-agy", "enabled": True, "version": __version__}]
+        )
         check = agy_doctor.check_plugin(agy)
-        assert check.ok and "installed and enabled" in check.meaning
+        assert check.ok and not check.warn
+        assert check.meaning == f"spanreed-agy {__version__} installed and enabled"
+
+    @pytest.mark.parametrize(
+        ("installed", "says"),
+        [
+            ("0.4.9", "spanreed-agy 0.4.9 is older than spanreed-bus 0.10.0"),
+            ("0.9.0", "spanreed-agy 0.9.0 is older than"),  # numbers, not text
+            ("0.11.0", "spanreed-agy 0.11.0 is newer than spanreed-bus 0.10.0"),
+            ("banana", "version ('banana') cannot be compared with spanreed-bus 0.10.0"),
+            (7, "version (7) cannot be compared"),
+            (None, "lists no version"),
+        ],
+    )
+    def test_another_version_warns_with_the_fix_and_does_not_fail(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, installed: object, says: str
+    ) -> None:
+        monkeypatch.setattr(agy_doctor, "__version__", "0.10.0")
+        entry = {"name": "spanreed-agy", "enabled": True, "version": installed}
+        if installed is None:
+            del entry["version"]
+        out = io.StringIO()
+        report = Report(out)
+        report.add(agy_doctor.check_plugin(_fake_agy(tmp_path, [entry])))
+        assert report.ok and out.getvalue().startswith("[WARN] plugin: ")
+        assert says in out.getvalue()
+        assert (
+            "run this from the folder that holds your `spanreed` clone (not inside it): "
+            "`git -C spanreed fetch --tags && git -C spanreed checkout v0.10.0 && "
+            "agy plugin install spanreed/plugins/spanreed-agy`"
+        ) in out.getvalue()
+
+    def test_a_package_that_is_not_a_release_warns(self) -> None:
+        check = agy_doctor.plugin_version_check("0.5.0", "0.0.0+unknown")
+        assert check.warn and "0.0.0+unknown, not a release" in check.meaning
+        assert "checkout" not in check.meaning  # there is no such tag to check out
+        assert (
+            "Run this from the folder that holds your `spanreed` clone (not inside it): "
+            "`agy plugin install spanreed/plugins/spanreed-agy`"
+        ) in check.meaning
+
+    def test_the_fix_is_the_readmes_commands(self) -> None:
+        readme = (Path(__file__).parents[2] / "README.md").read_text()
+        assert agy_doctor.PLUGIN_INSTALL in readme.splitlines()
+        assert agy_doctor.PLUGIN_CHECKOUT.format(version="X.Y.Z") in readme
 
     def test_disabled(self, tmp_path: Path) -> None:
         agy = _fake_agy(tmp_path, [{"name": "spanreed-agy", "enabled": False}])

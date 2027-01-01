@@ -1220,3 +1220,17 @@ platform reads are in each run's uploaded `agy-platform.txt`, not in the job log
   a real `conjoin` over `ssh` to a local `sshd`, both ways; a sleeper on the far "host" created,
   listed, woken, slept and retired with `--host`; and the three Codex modes. The `conjoin` tests
   simulate two hosts on one machine with two state roots (#157).
+
+## Test 24: does `agy plugin install` update an installed plugin? (2027-01-01)
+
+For the doctor's version warning (#181). `agy` 1.5.28 on Linux, under an empty temporary `HOME`;
+nothing under the real `~/.gemini` was touched, and no session or model call was made. Copies of
+`plugins/spanreed-agy` with an edited `version` were installed one over another. **Measured**:
+
+- **It replaces the installed copy, in both directions.** Installing 0.5.0 over 0.4.9, and 0.4.0
+  over 0.5.0, exited 0 and printed "(replaced existing installation)"; `agy plugin list --json`
+  then gave the new version. A file that only the old copy had was gone.
+- **A disabled plugin stays disabled** when it is installed again.
+- **A plugin with no `version` installs**, and its `plugin list --json` entry has no `version` key.
+
+Not measured: macOS, and a session that is running while its plugin is replaced.

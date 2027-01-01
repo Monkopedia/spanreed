@@ -1417,7 +1417,10 @@ launch:
 `--doctor` runs the same checks on demand. It does not need a session.
 
 - The version check.
-- **The plugin**: `agy plugin list --json` shows spanreed's plugin installed and enabled.
+- **The plugin**: `agy plugin list --json` shows spanreed's plugin installed and enabled, and at
+  the package's version. The two are installed separately and share the hook names and the
+  `.fast` format, so a plugin that is older or newer, or whose version is missing or cannot be
+  compared, prints WARN with both versions and the command that updates it (#181).
 - **A throwaway server.** It starts `agy` under a pseudo-terminal in the current directory, with a
   fresh token and no prompt, finds the port, runs the probe, reads the log line as a cross-check
   on the port, and kills it. **This makes no model call.** The server is up before any prompt,
@@ -1439,8 +1442,9 @@ launch:
 
 On a Mac, this is the validation path for G13: its output names the macOS form to fix.
 
-Each check prints pass or fail and what that means. An untested version prints WARN and does
-not fail the doctor, since the version policy is to check and warn, never refuse. A full wake test needs two model turns, one to
+Each check prints pass or fail and what that means. An untested `agy` version, or a
+plugin version that does not match the package's, prints WARN and does not fail the doctor, since
+the version policy is to check and warn, never refuse. A full wake test needs two model turns, one to
 create a conversation and one rung, so it is not part of v1's doctor (G11). CI cannot run any of
 this, because `agy` is not on the build host. A Codex worker has the same limit.
 

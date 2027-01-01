@@ -280,6 +280,16 @@ git clone https://github.com/Monkopedia/spanreed
 agy plugin install spanreed/plugins/spanreed-agy
 ```
 
+`uv tool upgrade spanreed-bus` does not touch the plugin: `agy` keeps its own copy. After
+an upgrade, update the clone to the same release and install again, which replaces the
+copy; the doctor below warns while the two versions differ. Run these from the folder that
+holds the clone, as above:
+
+```bash
+git -C spanreed fetch --tags && git -C spanreed checkout vX.Y.Z   # the spanreed-bus version `uv tool list` shows
+agy plugin install spanreed/plugins/spanreed-agy
+```
+
 Check the machine first. The doctor makes no model call: it starts a throwaway
 `agy`, probes its server, and kills it. If `agy` itself needs a key to start
 (`GEMINI_API_KEY` when `settings.json` names the Gemini provider), the doctor
