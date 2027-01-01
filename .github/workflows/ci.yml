@@ -10,10 +10,12 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
+      # An exact version because setup-uv publishes no major tags after v7: there is
+      # no `@v10`. The same holds in release.yml and live.yml.
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
 
