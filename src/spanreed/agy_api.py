@@ -54,6 +54,14 @@ class Reply:
             return f"no answer ({self.text})"
         return f"HTTP {self.status} {self.text[:200]}"
 
+    def kind(self) -> str:
+        """What sort of answer this is, the same for every failure of one sort: the
+        status and Connect code, or the transport error. Not the message, which
+        carries a per-request error id."""
+        if self.status == 0:
+            return f"no answer ({self.text})"
+        return f"HTTP {self.status} {self.code}"
+
 
 PostFn = Callable[[int, str, dict[str, str], dict[str, Any]], Reply]
 

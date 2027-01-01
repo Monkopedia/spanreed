@@ -286,7 +286,7 @@ class TestLog:
         for _ in range(3):
             live.cycle()
         assert self.texts(log)[2:] == [
-            "status read recovered: RUN_STATE_IDLE, after 50 failed read(s) over 100 s",
+            "status read recovered: RUN_STATE_IDLE, after 50 failed read(s), the first 100 s ago",
             "wake on",
         ]
 
@@ -301,11 +301,54 @@ class TestLog:
         reads = [t for t in self.texts(log) if t.startswith("status")]
         assert reads == [
             "status unreadable: HTTP 500 internal",
-            "status unreadable: runState 'RUN_STATE_NEW' (changed, after 3 failed read(s) over 6 s)",
+            "status unreadable: runState 'RUN_STATE_NEW' (changed, after 3 failed read(s), the first 6 s ago)",
         ]
         live.server.run_state = "RUN_STATE_IDLE"
         live.cycle()
-        assert any("after 6 failed read(s) over 12 s" in t for t in self.texts(log))
+        assert any("after 6 failed read(s), the first 12 s ago" in t for t in self.texts(log))
+
+    @staticmethod
+    def rpc_error(n: int, status: int = 500, code: str = "internal") -> agy_api.Reply:
+        return _json(status, {"code": code, "message": f"RPC error (error ID: {n:08x})"})
+
+    def test_an_error_id_that_differs_on_every_read_is_not_a_change(
+        self, live: Rig, log: io.StringIO
+    ) -> None:
+        for n in range(50):
+            live.server.status_reply = self.rpc_error(n)
+            live.cycle()
+        first = f"status unreadable: {self.rpc_error(0).describe()}"
+        assert self.texts(log) == [first, f"wake blind: {first}"]
+        assert "00000031" in (live.row()[1] or "")  # the row has the latest text
+
+    def test_another_kind_of_failure_is_logged_on_both_lines(
+        self, live: Rig, log: io.StringIO
+    ) -> None:
+        kinds: list[Callable[[int], agy_api.Reply]] = [
+            self.rpc_error,
+            lambda n: self.rpc_error(n, code="unavailable"),
+            lambda n: self.rpc_error(n, status=503, code="unavailable"),
+            lambda _n: agy_api.Reply(0, None, "TimeoutError"),
+            lambda _n: agy_api.Reply(0, None, "ConnectionRefusedError"),
+        ]
+        for i, kind in enumerate(kinds):
+            for n in range(5):
+                live.server.status_reply = kind(10 * i + n)
+                live.cycle()
+        texts = self.texts(log)
+        assert len([t for t in texts if t.startswith("status unreadable")]) == len(kinds)
+        assert len([t for t in texts if t.startswith("wake blind")]) == len(kinds)
+        assert len(texts) == 2 * len(kinds)
+
+    def test_another_blind_reason_is_logged_while_the_error_id_varies(
+        self, live: Rig, log: io.StringIO
+    ) -> None:
+        for n in range(15):
+            live.held = None if 5 <= n < 10 else {CONV}
+            live.server.status_reply = self.rpc_error(n)
+            live.cycle()
+        wakes = [t for t in self.texts(log) if t.startswith("wake")]
+        assert ["presence lock unreadable" in t for t in wakes] == [False, True, False]
 
     def test_a_second_failure_after_a_recovery_is_logged_again(
         self, live: Rig, log: io.StringIO
@@ -321,7 +364,7 @@ class TestLog:
             reads
             == [
                 "status unreadable: HTTP 500 internal",
-                "status read recovered: RUN_STATE_IDLE, after 2 failed read(s) over 4 s",
+                "status read recovered: RUN_STATE_IDLE, after 2 failed read(s), the first 4 s ago",
             ]
             * 2
         )
