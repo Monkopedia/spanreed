@@ -8,6 +8,7 @@ clock. The real readers are tested in ``test_agy_platform.py`` and ``test_agy_ap
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from collections.abc import Callable
@@ -244,8 +245,6 @@ class TestLaunch:
         assert rec.lock_table == "unavailable: the reader did not see the test child's lock"
 
     def test_the_log_has_no_token(self, store: StateStore, tmp_path: Path) -> None:
-        import io
-
         rig = Rig(store, tmp_path)
         log = io.StringIO()
         rig.waker._log = log  # pyright: ignore[reportPrivateUsage]
@@ -257,6 +256,91 @@ class TestLaunch:
         assert token and token not in log.getvalue()
         assert "probe heartbeat: pass" in log.getvalue() and "rang" in log.getvalue()
         assert "SECRET BODY" not in log.getvalue()
+
+
+# ---------------------------------------------------------------- the log
+
+
+class TestLog:
+    """A condition that lasts is not logged again on each cycle (#180)."""
+
+    @pytest.fixture
+    def log(self, live: Rig) -> io.StringIO:
+        log = io.StringIO()
+        live.waker._log = log  # pyright: ignore[reportPrivateUsage]
+        return log
+
+    @staticmethod
+    def texts(log: io.StringIO) -> list[str]:
+        return [line.split(" ", 1)[1] for line in log.getvalue().splitlines()]
+
+    def test_a_failing_status_read_is_logged_once_and_its_recovery_counted(
+        self, live: Rig, log: io.StringIO
+    ) -> None:
+        live.server.status_reply = agy_api.Reply(500, None, "internal")
+        for _ in range(50):
+            live.cycle()
+        failing = "status unreadable: HTTP 500 internal"
+        assert self.texts(log) == [failing, f"wake blind: {failing}"]
+        live.server.status_reply = None
+        for _ in range(3):
+            live.cycle()
+        assert self.texts(log)[2:] == [
+            "status read recovered: RUN_STATE_IDLE, after 50 failed read(s) over 100 s",
+            "wake on",
+        ]
+
+    def test_a_changed_status_error_is_logged(self, live: Rig, log: io.StringIO) -> None:
+        live.server.status_reply = agy_api.Reply(500, None, "internal")
+        for _ in range(3):
+            live.cycle()
+        live.server.status_reply = None
+        live.server.run_state = "RUN_STATE_NEW"
+        for _ in range(3):
+            live.cycle()
+        reads = [t for t in self.texts(log) if t.startswith("status")]
+        assert reads == [
+            "status unreadable: HTTP 500 internal",
+            "status unreadable: runState 'RUN_STATE_NEW' (changed, after 3 failed read(s) over 6 s)",
+        ]
+        live.server.run_state = "RUN_STATE_IDLE"
+        live.cycle()
+        assert any("after 6 failed read(s) over 12 s" in t for t in self.texts(log))
+
+    def test_a_second_failure_after_a_recovery_is_logged_again(
+        self, live: Rig, log: io.StringIO
+    ) -> None:
+        for _ in range(2):
+            live.server.status_reply = agy_api.Reply(500, None, "internal")
+            live.cycle()
+            live.cycle()
+            live.server.status_reply = None
+            live.cycle()
+        reads = [t for t in self.texts(log) if t.startswith("status")]
+        assert (
+            reads
+            == [
+                "status unreadable: HTTP 500 internal",
+                "status read recovered: RUN_STATE_IDLE, after 2 failed read(s) over 4 s",
+            ]
+            * 2
+        )
+
+    def test_a_stalled_turn_is_logged_once_while_the_row_counts_minutes(
+        self, live: Rig, log: io.StringIO
+    ) -> None:
+        live.server.run_state = "RUN_STATE_RUNNING"
+        live.mail()
+        for _ in range(21):
+            live.cycle(60.0)
+        assert live.row()[:2] == ("stalled", "turn running for 20 min with mail waiting")
+        assert self.texts(log) == ["wake stalled: turn running for 10 min with mail waiting"]
+        m = live.mail()
+        live.commit(m)
+        live.cycle()
+        assert self.texts(log)[1:] == [
+            "wake on (was stalled: turn running for 20 min with mail waiting)"
+        ]
 
 
 # ---------------------------------------------------------------- the cycle

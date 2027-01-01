@@ -142,6 +142,10 @@ class Waker:
         self.last_row: AgyRow | None = None
         self.last_status: str | None = None
         self.last_ring_result = ""
+        self.status_failing: str | None = None
+        """The last logged reason the status read fails; ``None`` while it works."""
+        self.status_failures = 0
+        self.status_failing_since = 0.0
         self.cycle_started: float | None = None
 
     # ------------------------------------------------------------ logging
@@ -168,10 +172,35 @@ class Waker:
 
     def _publish(self, wake: str, note: str | None) -> None:
         row = AgyRow(wake=wake, note=note)
-        if row != self.last_row:
+        was = self.last_row
+        if row != was:
             self.store.set_agy_wake(self.agent_id, self.pid, self.pid_start, row)
-            self.log(f"wake {wake}" + (f": {note}" if note else ""))
+            # A stalled note counts minutes: the row follows it, the log does not (#180).
+            if not (wake == "stalled" and was is not None and was.wake == "stalled"):
+                ended = f" (was stalled: {was.note})" if was and was.wake == "stalled" else ""
+                self.log(f"wake {wake}" + (f": {note}" if note else "") + ended)
             self.last_row = row
+
+    def _log_status_read(self, reason: str | None, state: str | None) -> None:
+        """Log a failing status read when it starts, changes and recovers, not each
+        cycle (#180): the log is kept, and a session can sit in ``blind`` for days."""
+        if reason is None:
+            if self.status_failing is not None:
+                self.log(f"status read recovered: {state}, after {self._status_failed_for()}")
+            self.status_failing = None
+            self.status_failures = 0
+            return
+        if self.status_failing is None:
+            self.status_failing_since = self._mono()
+            self.log(reason)
+        elif reason != self.status_failing:
+            self.log(f"{reason} (changed, after {self._status_failed_for()})")
+        self.status_failing = reason
+        self.status_failures += 1
+
+    def _status_failed_for(self) -> str:
+        seconds = int(self._mono() - self.status_failing_since)
+        return f"{self.status_failures} failed read(s) over {seconds} s"
 
     # ------------------------------------------------------------ launch
 
@@ -265,7 +294,7 @@ class Waker:
                     else f"status unreadable: {reply.describe()}"
                 )
                 reads.blind.append(reads.status_reason)
-                self.log(reads.status_reason)
+            self._log_status_read(reads.status_reason, state)
         return reads
 
     def cycle(self) -> bool:
