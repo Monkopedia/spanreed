@@ -24,11 +24,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO, cast
 
-from spanreed import agy_api, agy_platform
+from spanreed import __version__, agy_api, agy_platform
 from spanreed.agy_launcher import TOKEN_ENV, check_version
 from spanreed.agy_record import AgyDir
 
 PLUGIN_NAME = "spanreed-agy"
+PLUGIN_INSTALL = "agy plugin install spanreed/plugins/spanreed-agy"
+"""The README's command, run from the clone's parent. It also replaces an installed
+copy (findings.md, Test 24)."""
 LOG_PORT = re.compile(r"listening on random port at (\d+) for HTTP\b")
 
 
@@ -39,8 +42,9 @@ class Check:
     meaning: str
     output: str = ""
     warn: bool = False
-    """Printed as WARN and does not fail the doctor: an untested ``agy`` version,
-    which the owner's rule is to check and warn about, never refuse."""
+    """Printed as WARN and does not fail the doctor: an untested ``agy`` version, or a
+    plugin from another release than the package (#181). The owner's rule for both is
+    to check and warn, never refuse."""
 
 
 class Report:
@@ -171,6 +175,51 @@ def check_stat() -> Check:
 # ---------------------------------------------------------------- agy checks
 
 
+def _release(version: object) -> tuple[int, ...] | None:
+    """``0.5.0`` as ``(0, 5, 0)``; ``None`` for anything but dotted numbers."""
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(\.[0-9]+)*", version):
+        return None
+    return tuple(int(part) for part in version.split("."))
+
+
+def plugin_version_check(plugin: object, package: str) -> Check:
+    """The enabled plugin's version against the package's (#181). The two are installed
+    separately and share the hook names and the ``.fast`` format, so a pair from
+    different releases is a warning."""
+    have, want = _release(plugin), _release(package)
+    if have is not None and have == want:
+        return Check("plugin", True, f"{PLUGIN_NAME} {plugin} installed and enabled")
+    if want is None:
+        return Check(
+            "plugin",
+            False,
+            f"{PLUGIN_NAME} {plugin or '(no version)'} is installed and enabled, but this "
+            f"spanreed-bus is {package}, not a release, so the two cannot be compared; "
+            f"install the plugin from the same checkout as the package: `{PLUGIN_INSTALL}`",
+            warn=True,
+        )
+    if have is None:
+        found = (
+            f"{PLUGIN_NAME} is installed and enabled, but its version ({plugin!r}) cannot be "
+            f"compared with spanreed-bus {package}"
+            if plugin is not None
+            else f"{PLUGIN_NAME} is installed and enabled, but `agy` lists no version for it "
+            f"to compare with spanreed-bus {package}"
+        )
+    else:
+        found = (
+            f"{PLUGIN_NAME} {plugin} is {'older' if have < want else 'newer'} than "
+            f"spanreed-bus {package}; mail delivery may not work between them"
+        )
+    return Check(
+        "plugin",
+        False,
+        f"{found}. To update the plugin, check out tag v{package} in your clone of "
+        f"spanreed, then run `{PLUGIN_INSTALL}`: it replaces the installed copy",
+        warn=True,
+    )
+
+
 def check_plugin(agy: str) -> Check:
     result = agy_platform.run_bounded([agy, "plugin", "list", "--json"], 10.0)
     if result is None or result[0] != 0:
@@ -184,9 +233,7 @@ def check_plugin(agy: str) -> Check:
         entry = cast("dict[str, object]", item) if isinstance(item, dict) else {}
         if entry.get("name") == PLUGIN_NAME:
             if entry.get("enabled") is True:
-                return Check(
-                    "plugin", True, f"{PLUGIN_NAME} {entry.get('version')} installed and enabled"
-                )
+                return plugin_version_check(entry.get("version"), __version__)
             return Check(
                 "plugin",
                 False,
