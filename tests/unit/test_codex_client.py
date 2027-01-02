@@ -32,7 +32,14 @@ from typing import Any
 
 import pytest
 
-from spanreed.codex_client import CodexClient, CodexError, CodexNotInitialized, ws_decode, ws_encode
+from spanreed.codex_client import (
+    CodexClient,
+    CodexError,
+    CodexNotInitialized,
+    CodexSendError,
+    ws_decode,
+    ws_encode,
+)
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 """RFC 6455's handshake GUID, spelled out here rather than imported from the
@@ -101,6 +108,10 @@ class StubServer:
         self.received: list[dict[str, Any]] = []
         self.client_replies: list[dict[str, Any]] = []
         self.conn: socket.socket | None = None
+        self.reading = threading.Event()
+        """Clear it to make the server stop reading. The read already blocked in
+        ``recv`` still takes one chunk (at most 64KB), then the loop waits here."""
+        self.reading.set()
         self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._listener.bind(str(path))
         self._listener.listen(1)
@@ -140,6 +151,7 @@ class StubServer:
         return False
 
     def close(self) -> None:
+        self.reading.set()
         with contextlib.suppress(OSError):
             self._listener.close()
         if self.conn is not None:
@@ -157,6 +169,7 @@ class StubServer:
             while True:
                 decoded = ws_decode(buf)
                 if decoded is None:
+                    self.reading.wait()
                     chunk = conn.recv(65536)
                     if not chunk:
                         return
@@ -376,6 +389,78 @@ class TestConnectionLoss:
         message = str(caught.value)
         assert "server closed the connection during thread/start" in message
         assert "ConnectionResetError" in message, "the reset path, not a clean EOF"
+
+
+LARGE = 2_000_000
+"""Bytes no default unix socket buffer holds (about 200KB), so a send this size
+cannot finish until the server reads."""
+
+
+class TestSendTimeout:
+    """Issue #135: a read sets the socket's timeout to what is left of its own
+    deadline, and writes used to inherit it."""
+
+    def test_a_large_send_after_an_idle_read_gets_the_full_timeout(
+        self, connected: Callable[..., tuple[StubServer, CodexClient]]
+    ) -> None:
+        """The idle read leaves at most 0.05s on the socket and the server
+        resumes reading after 0.5s, so a send that inherits the read's timeout
+        always fails and one with the configured 5s always has time."""
+        stub, client = connected()
+        assert not client.wait_for_turn(timeout=0.05).completed
+        stub.reading.clear()
+        resume = threading.Timer(0.5, stub.reading.set)
+        resume.start()
+        try:
+            assert client.turn_start("t-1", "x" * LARGE) == {"ok": "turn/start"}
+        finally:
+            resume.cancel()
+
+    def test_a_send_the_server_never_reads_names_the_timeout(
+        self, connected: Callable[..., tuple[StubServer, CodexClient]]
+    ) -> None:
+        stub, client = connected()
+        stub.reading.clear()
+        client.timeout = 0.2
+        with pytest.raises(CodexSendError) as caught:
+            client.turn_start("t-1", "x" * LARGE)
+        assert caught.value.method == "turn/start"
+        assert "did not read all of turn/start within 0.2s" in str(caught.value)
+
+    def test_a_pong_that_cannot_be_sent_is_fatal_under_the_configured_timeout(
+        self, connected: Callable[..., tuple[StubServer, CodexClient]]
+    ) -> None:
+        """The pong used to run under the turn's deadline, and its TimeoutError
+        was then taken for that deadline expiring: an unfinished turn on a
+        stream left with half a frame in it. The ping is far over RFC 6455's
+        125 bytes so that its echo cannot fit the socket buffer."""
+        stub, client = connected()
+        assert stub.conn is not None
+        stub.reading.clear()
+        client.timeout = 0.2
+        ping = server_encode(b"p" * LARGE, 0x9)
+        sender = threading.Thread(target=stub.conn.sendall, args=(ping,), daemon=True)
+        sender.start()
+        with pytest.raises(CodexSendError) as caught:
+            client.wait_for_turn(timeout=5.0)
+        sender.join(5.0)
+        assert caught.value.method is None, "a lost pong says nothing about a turn/start"
+        assert "did not read all of a pong within 0.2s" in str(caught.value)
+
+    def test_close_does_not_wait_out_the_timeout_on_a_stalled_server(
+        self, connected: Callable[..., tuple[StubServer, CodexClient]]
+    ) -> None:
+        stub, client = connected()
+        stub.reading.clear()
+        client.timeout = 0.2
+        with pytest.raises(CodexSendError):
+            client.turn_start("t-1", "x" * LARGE)
+        sock = client._sock  # pyright: ignore[reportPrivateUsage]
+        assert sock is not None
+        sock.settimeout(30.0)  # as a send under a long configured timeout leaves it
+        started = time.monotonic()
+        client.close()
+        assert time.monotonic() - started < 10.0
 
 
 # ------------------------------------------------- server→client requests
