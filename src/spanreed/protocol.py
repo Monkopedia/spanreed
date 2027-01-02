@@ -106,12 +106,13 @@ class Agent(BaseModel):
 
     pid_start: int | None = None
     """Start-time of ``pid`` captured at registration (Linux: clock ticks since
-    boot, from ``/proc/<pid>/stat``). Used to detect PID reuse — if the agent
+    boot, from ``/proc/<pid>/stat``; macOS: microseconds since the epoch, from
+    ``sysctl``). Used to detect PID reuse — if the agent
     dies and the OS recycles its PID onto an unrelated process, the start-time
     won't match, so liveness checks can tell the agent is actually gone.
 
-    ``None`` when the start-time couldn't be read (e.g. no ``/proc``, as on
-    macOS); liveness then falls back to a bare PID-alive check.
+    ``None`` when the start-time couldn't be read, and on macOS rows written
+    before spanreed read it there; liveness then falls back to a bare PID-alive check.
     """
 
     last_seen: datetime

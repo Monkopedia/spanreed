@@ -49,7 +49,7 @@ The plugin also runs:
 - A `SessionStart` hook to register the agent into the bus.
 - A `Stop` hook (or PID-based liveness in the daemon) to deregister.
 
-**Liveness model.** Presence is PID-based, not heartbeat-based: an agent is live iff its registered PID is alive *and* that PID's start-time matches what was captured at registration. The start-time match is what makes "trust the PID" safe — it catches the case where the agent died and the OS recycled its PID onto an unrelated process. We deliberately avoid a `last_seen` TTL / timer-driven heartbeat: waking idle agents just to refresh a timestamp is wasteful, and a quiet-but-alive agent must never be reported as gone. (Start-time is unavailable without `/proc`, e.g. on macOS; there we fall back to a bare PID-alive check and accept the small reuse risk.)
+**Liveness model.** Presence is PID-based, not heartbeat-based: an agent is live iff its registered PID is alive *and* that PID's start-time matches what was captured at registration. The start-time match is what makes "trust the PID" safe — it catches the case where the agent died and the OS recycled its PID onto an unrelated process. We deliberately avoid a `last_seen` TTL / timer-driven heartbeat: waking idle agents just to refresh a timestamp is wasteful, and a quiet-but-alive agent must never be reported as gone. (Linux reads the start-time from `/proc`, macOS from `sysctl`. Where it could not be read at registration, we fall back to a bare PID-alive check and accept the small reuse risk.)
 
 ## Trust model
 
@@ -701,9 +701,10 @@ person validates them on a Mac (below).
   `waker_pid_start` and every comparison against them use the `liveness` form above: field 22
   on Linux, `p_starttime` on macOS. The launcher writes `pid_start` for its own pid, which is
   `agy`'s after the `exec`, with the same reader every later comparison uses. The hook's
-  `hook_start` is the same read. The registry row keeps the bus-wide rule (protocol.md,
-  "Liveness"): its `pid_start` is `null` on macOS, with the bare pid check, which is why the
-  overlay below reads the record's values instead.
+  `hook_start` is the same read. Registry rows, peer links and sleepers use the
+  same reader (`store.pid_start_time` calls it), under the bus-wide rule (protocol.md,
+  "Liveness"). That rule cannot say "unreadable" or "zombie", which is why the overlay below
+  reads the record's values instead.
 - **Liveness that cannot answer.** Only a definite answer makes the record stale: `kill`
   reports no such process, or the start time is read and differs. A read that cannot answer (the
   `sysctl` call fails, or returns no entry while `kill` says the pid exists) **never deletes
