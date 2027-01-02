@@ -83,6 +83,7 @@ from spanreed.codex_approvals import (
 from spanreed.codex_client import (
     CodexClient,
     CodexError,
+    CodexSendError,
     NotificationHandler,
     ServerRequestHandler,
     TurnResult,
@@ -911,6 +912,24 @@ class CodexWorker:
             # Re-raised rather than swallowed — a worker with a dead transport
             # that keeps polling is alive in the registry and useless in fact.
             self.client.settle()
+            if isinstance(exc, CodexSendError) and exc.method == "turn/start":
+                # Just as fatal, but app-server never had the whole request, so
+                # the sender must not be told that a turn's side effects stand.
+                self.log.write(
+                    f"[codex-worker] TURN/START COULD NOT BE SENT for {message.msg_id} from "
+                    f"{message.from_agent}: {exc}. {self.client.server_status()}. The turn "
+                    f"never started, and it is NOT retried. The worker is shutting down — "
+                    f"restart it, and read the app-server output below for why the server "
+                    f"stopped reading or went away."
+                )
+                self._reply(
+                    message,
+                    f"[codex-worker {config.name}] your message could not be sent to the "
+                    f"app-server in full, so your turn never started: nothing was run for it, "
+                    f"and it was not retried. The worker is shutting down; ask its owner to "
+                    f"restart it, then send the message again.",
+                )
+                raise
             self.log.write(
                 f"[codex-worker] THE APP-SERVER CONNECTION DROPPED MID-TURN for "
                 f"{message.msg_id} from {message.from_agent}: {type(exc).__name__}: {exc}. "

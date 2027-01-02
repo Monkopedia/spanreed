@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import io
 import os
+import socket
 import subprocess
 import time
 from collections.abc import Callable, Iterator
@@ -36,7 +37,7 @@ from typing import Any
 import pytest
 
 from spanreed import cli
-from spanreed.codex_client import CodexClient
+from spanreed.codex_client import CodexClient, CodexSendError
 from spanreed.codex_worker import (
     AGENT_MESSAGE_DELTA,
     AUTH_TOKENS_REFRESH,
@@ -311,6 +312,58 @@ class TestProcessAndTransport:
         log = log_of(worker)
         assert "THE APP-SERVER CONNECTION DROPPED MID-TURN" in log
         assert "server sent a WebSocket close frame" in log
+        (reply,) = replies(store)
+        assert "the app-server connection dropped in the middle of your turn" in reply.body
+
+    @pytest.mark.parametrize("fault", ["stalled", "gone"])
+    def test_a_turn_start_that_cannot_be_sent_says_the_turn_never_started(
+        self, make_worker: MakeWorker, store: StateStore, fault: str
+    ) -> None:
+        """Issue #135: the sender used to be told the connection dropped in the
+        middle of a turn whose file changes stand, for a turn app-server never
+        received in full. Still fatal: the stream is unusable either way."""
+        stub, worker = make_worker()
+        register_sender(store)
+        original = mail(store, worker, "x" * 2_000_000)
+        if fault == "stalled":
+            stub.reading.clear()
+            worker.client.timeout = 0.2
+        else:
+            assert stub.conn is not None
+            stub.conn.shutdown(socket.SHUT_RDWR)
+
+        with pytest.raises(ConnectionError):
+            worker.run(max_polls=1)
+
+        log = log_of(worker)
+        assert "TURN/START COULD NOT BE SENT" in log
+        assert "DROPPED MID-TURN" not in log
+        (reply,) = replies(store)
+        assert "so your turn never started" in reply.body
+        assert "in the middle of your turn" not in reply.body
+        assert reply.in_reply_to == original.msg_id
+
+    def test_an_approval_answer_that_cannot_be_sent_is_still_a_drop_mid_turn(
+        self, make_worker: MakeWorker, store: StateStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failed send is only "never started" when it was `turn/start` that
+        failed. An answer to the server's own request goes out mid-turn."""
+
+        def ask(stub: StubServer, msg: dict[str, Any]) -> None:
+            stub.ask("srv-1", "item/unknown", {})
+
+        stub, worker = make_worker(app_server(ask))
+        register_sender(store)
+        mail(store, worker, "go")
+
+        def hang_up(method: str, params: dict[str, Any]) -> None:
+            assert stub.conn is not None
+            stub.conn.shutdown(socket.SHUT_RDWR)
+
+        monkeypatch.setattr(worker.client, "_on_server_request", hang_up)
+        with pytest.raises(CodexSendError):
+            worker.run(max_polls=1)
+
         (reply,) = replies(store)
         assert "the app-server connection dropped in the middle of your turn" in reply.body
 

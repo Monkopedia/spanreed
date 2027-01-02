@@ -103,6 +103,22 @@ class CodexError(RuntimeError):
         self.data = data
 
 
+class CodexSendError(ConnectionError):
+    """A frame could not be written in full, so the connection is unusable.
+
+    ``method`` is the request or notification that was being sent, and ``None``
+    for an answer to the server (a reply or a pong). It separates a
+    ``turn/start`` that never went out from a connection lost mid-turn.
+
+    The server cannot have acted on the frame: ``sendall`` raises only while
+    bytes are still unsent, and a frame missing its end is not a message.
+    """
+
+    def __init__(self, message: str, method: str | None) -> None:
+        super().__init__(message)
+        self.method = method
+
+
 class CodexNotInitialized(RuntimeError):
     """Raised for a request made before the ``initialize``/``initialized`` handshake.
 
@@ -491,6 +507,9 @@ class CodexClient:
         """Close the connection and reap the spawned server, if any."""
         if self._sock is not None:
             with contextlib.suppress(OSError):
+                # A courtesy, so bounded: a server that stopped reading must
+                # not hold up close() for a whole send timeout.
+                self._sock.settimeout(1.0)
                 self._sock.sendall(ws_encode(b"", _OP_CLOSE))
             with contextlib.suppress(OSError):
                 self._sock.close()
@@ -875,20 +894,39 @@ class CodexClient:
     # -- wire --------------------------------------------------------------
 
     def _send(self, msg: dict[str, Any]) -> None:
+        method = msg.get("method")
+        self._send_frame(
+            ws_encode(json.dumps(msg).encode()),
+            method or "a reply to a server request",
+            method=method,
+        )
+
+    def _send_frame(self, frame: bytes, what: str, *, method: str | None = None) -> None:
+        """Write one whole frame, or raise :class:`CodexSendError`."""
         if self._sock is None:
             raise RuntimeError("not connected")
         try:
-            self._sock.sendall(ws_encode(json.dumps(msg).encode()))
+            # Every write sets its own timeout: the last read left the socket
+            # with whatever remained of that read's deadline, which after an
+            # idle read is next to nothing (issue #135).
+            self._sock.settimeout(self.timeout)
+            self._sock.sendall(frame)
+        except TimeoutError as exc:
+            raise CodexSendError(
+                f"the app-server did not read all of {what} within {self.timeout:g}s; "
+                f"part of it may have been written, so the connection is unusable",
+                method,
+            ) from exc
         except OSError as exc:
             # A server that has already gone away fails the *write*, and the
             # bare `[Errno 32] Broken pipe` that comes out says nothing about
             # what was being sent or to whom. Callers branch on ConnectionError
             # (BrokenPipeError is one), so the type is preserved and only the
             # sentence improves.
-            raise ConnectionError(
-                f"the app-server connection was gone before "
-                f"{msg.get('method') or 'a reply to a server request'} could be sent: "
-                f"{type(exc).__name__}: {exc}"
+            raise CodexSendError(
+                f"the app-server connection was gone before {what} could be sent: "
+                f"{type(exc).__name__}: {exc}",
+                method,
             ) from exc
 
     def credit_deadline(self, seconds: float) -> None:
@@ -947,7 +985,7 @@ class CodexClient:
             if opcode == _OP_PING:
                 # A dropped ping gets the connection closed under us, and that
                 # looks identical to the server refusing the call in progress.
-                sock.sendall(ws_encode(payload, _OP_PONG))
+                self._send_frame(ws_encode(payload, _OP_PONG), "a pong")
                 continue
             if opcode not in (_OP_TEXT, _OP_BINARY):
                 continue
