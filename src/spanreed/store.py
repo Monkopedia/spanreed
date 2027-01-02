@@ -51,6 +51,7 @@ from typing import Literal, cast
 
 from pydantic import BaseModel
 
+from spanreed import agy_platform
 from spanreed._fsmode import open_private, private_dir, touch_private, write_private_text
 from spanreed.agy_record import AgyDir, overlay_wake
 from spanreed.protocol import (
@@ -129,26 +130,16 @@ def _is_pid_alive(pid: int) -> bool:
 
 
 def pid_start_time(pid: int) -> int | None:
-    """Start-time of ``pid`` (Linux: clock ticks since boot), or ``None``.
+    """Start-time of ``pid`` in this platform's form, or ``None`` if unreadable.
 
-    Read from field 22 of ``/proc/<pid>/stat``. Used to distinguish a live
-    agent from an unrelated process that recycled its PID after the agent
-    died. Returns ``None`` when unavailable — the process is already gone, or
-    there's no ``/proc`` (e.g. macOS) — and callers then fall back to a bare
-    PID-alive check.
+    The bus's name for :func:`spanreed.agy_platform.start_time`, the one reader
+    (Linux: clock ticks since boot; macOS: microseconds since the epoch). Used
+    to distinguish a live agent from an unrelated process that recycled its PID
+    after the agent died. ``None`` means the process is already gone, the read
+    failed, or the platform has no reader. Recorded as ``None``, it leaves
+    callers with a bare PID-alive check.
     """
-    try:
-        data = Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
-        return None
-    # comm (field 2) is parenthesized and may itself contain spaces or
-    # parens, so split after the FINAL ')'. The remainder begins at field 3
-    # (state), making starttime (field 22) index 19 of the split.
-    try:
-        after = data[data.rindex(")") + 2 :].split()
-        return int(after[19])
-    except (ValueError, IndexError):
-        return None
+    return agy_platform.start_time(pid)
 
 
 def is_stale(agent: Agent) -> bool:
@@ -163,9 +154,10 @@ def is_stale(agent: Agent) -> bool:
     a timer (wasteful wakeups), so a live-but-quiet agent must not be flagged
     stale merely for not having sent anything recently.
 
-    When the recorded start-time is ``None`` (couldn't be read at register, as
-    on macOS), we trust the bare PID-alive check and accept the small reuse
-    risk.
+    When the recorded start-time is ``None`` (couldn't be read at register, or
+    a macOS row written before spanreed read start times there), we trust the
+    bare PID-alive check and accept the small reuse risk. A recorded one that
+    cannot be read now does not match, so the agent reads as stale.
     """
     if not _is_pid_alive(agent.pid):
         return True
@@ -375,7 +367,8 @@ class StateStore:
         the pid and its start time are unchanged (the session's own MCP
         ``register_agent`` call must not turn a not-live agy row into an ordinary
         live one), and clears it when either changes, which is another process
-        taking the row over, a recycled pid included.
+        taking the row over, a recycled pid included. A row with no start time
+        recorded is compared by pid alone, as in :meth:`set_agy_wake`.
         """
         if agent_id is not None:
             validate_agent_id(agent_id, qualified_ok=False)
@@ -406,8 +399,8 @@ class StateStore:
                     # status from a prior session would mislead the fleet view.
                     if agy is not None:
                         existing.agy = agy
-                    elif (existing.pid, existing.pid_start) != (
-                        new_entry.pid,
+                    elif existing.pid != new_entry.pid or existing.pid_start not in (
+                        None,
                         new_entry.pid_start,
                     ):
                         existing.agy = None

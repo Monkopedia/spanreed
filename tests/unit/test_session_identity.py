@@ -224,7 +224,7 @@ class TestTheGuardSaysWhenItCouldNotRun:
     """Rule 7, on the residual #31 tracks.
 
     The staleness filter leans on ``pid_start`` to catch pid reuse. Where none
-    was recorded — macOS has no ``/proc`` — it cannot run, and the match rests
+    was recorded, because the read failed, it cannot run, and the match rests
     on the bare pid. The warning that overrides a visible answer should not
     sound more certain than it is.
     """
@@ -233,7 +233,7 @@ class TestTheGuardSaysWhenItCouldNotRun:
         agent_id, name = derive_agent_identity(wd)
         bus.register_agent(name=name, working_dir=str(wd), pid=pid, agent_id=agent_id)
         entry = bus.list_agents(include_stale=True)[0]
-        entry.pid_start = None  # what registration produces with no /proc
+        entry.pid_start = None  # what registration produces when the read fails
         bus._write_registry_unlocked([entry])  # pyright: ignore[reportPrivateUsage]
         return agent_id
 
@@ -258,9 +258,9 @@ class TestTheGuardSaysWhenItCouldNotRun:
     ) -> None:
         """Deliberately NOT treated as disqualifying.
 
-        On macOS *every* entry has no start time, so refusing these would hand
-        that platform back the unconditional bug — a certainty, traded away to
-        avoid a conjunction. Warn, resolve, and track the gap in #31.
+        On a host where the start-time read fails, *every* entry has no start
+        time, so refusing these would hand that host back the unconditional bug
+        — a certainty, traded away to avoid a conjunction. Warn and resolve.
         """
         home = tmp_path / "repo"
         home.mkdir()
@@ -274,18 +274,20 @@ class TestTheGuardSaysWhenItCouldNotRun:
 
     @pytest.fixture
     def platform_start_time(self, monkeypatch: pytest.MonkeyPatch) -> Callable[[int | None], None]:
-        """Force what ``pid_start_time`` returns, so either platform's behaviour
-        can be pinned from either platform.
+        """Force what ``pid_start_time`` returns, so a host where the
+        start-time read works and one where it fails can both be pinned anywhere.
 
-        ``register_agent`` (``store.py:176``) and ``is_stale`` (``store.py:108``)
-        both call this one module-level function, so patching it moves them
+        ``None`` models the failing read, not macOS: spanreed reads start times
+        there too (#31). ``test_store.py``'s ``TestDarwinStartTimes`` covers macOS.
+
+        ``register_agent`` and ``is_stale`` both call this one module-level function, so patching it moves them
         together and the simulated state is self-consistent.
 
         This exists because the first version of the test below carried a
-        ``skipif`` for hosts with no start time — which skipped on **macOS, the
-        platform this entire branch is about**, leaving the note's condition
-        unpinned there while the suite stayed green. A guard that silently does
-        not run on the platform it guards is not a guard.
+        ``skipif`` for hosts with no start time — which skipped on exactly the
+        hosts the note is about, leaving its condition unpinned there while the
+        suite stayed green. A guard that silently does not run on the host it
+        guards is not a guard.
         """
 
         def _set(value: int | None) -> None:
@@ -336,11 +338,11 @@ class TestTheGuardSaysWhenItCouldNotRun:
         monkeypatch: pytest.MonkeyPatch,
         platform_start_time: Callable[[int | None], None],
     ) -> None:
-        """The macOS half, pinned from Linux — the point of the fixture.
+        """The failing-read half, pinned from any host — the point of the fixture.
 
         Simulates a host where ``pid_start_time`` always returns ``None``: the
         entry registers with no start time, ``is_stale`` short-circuits to False
-        (``store.py:106``) so it stays resolvable, and the note must fire. On
+        so it stays resolvable, and the note must fire. On
         such a host the note is correct on *every* drift, which is exactly why
         skipping there proved nothing either way.
 
@@ -348,7 +350,7 @@ class TestTheGuardSaysWhenItCouldNotRun:
         mutation that proves it** — the test for that is distinguishability, not
         source similarity, since both end at the same assertion::
 
-            store.py:176   pid_start=pid_start_time(pid)  ->  pid_start=0
+            register_agent:  pid_start=pid_start_time(pid)  ->  pid_start=0
             => this test RED, test_drift_warning_admits_... still green
 
         The other test writes ``pid_start = None`` straight into the registry,
@@ -356,18 +358,9 @@ class TestTheGuardSaysWhenItCouldNotRun:
         ``register_agent`` and therefore also pins that the platform's answer is
         *propagated* into the entry.
 
-        The distinguishing mutation is not an artificial one, which is the
-        stronger reason to keep this: ``store.py:176`` is the exact line #31's
-        option 1 would change. A Darwin ``pid_start_time`` alters what
-        registration records, so this test is aimed at the code most likely to
-        move next — targeted coverage rather than incidental separability.
-        (#31 also requires that whoever lands that change relabel this
-        fixture: ``platform_start_time(None)`` would then model "a host where
-        the read fails" but no longer "macOS", and nothing here would go red.)
-
         Delete it only if you find that no mutation separates them any more.
         """
-        platform_start_time(None)  # a host with no /proc
+        platform_start_time(None)  # a host where the start-time read fails
         home = tmp_path / "repo"
         home.mkdir()
         elsewhere = tmp_path / "elsewhere"
@@ -385,8 +378,8 @@ class TestTheGuardSaysWhenItCouldNotRun:
     def test_no_note_when_the_answers_agree(
         self, bus: StateStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Nothing is riding on the match when it agrees with the directory, and
-        macOS would otherwise warn on every single command."""
+        """Nothing is riding on the match when it agrees with the directory, and a
+        host where the read fails would otherwise warn on every single command."""
         home = tmp_path / "repo"
         home.mkdir()
         self._register_without_start_time(bus, home, pid=os.getpid())

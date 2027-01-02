@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import subprocess
 import threading
 import time
@@ -12,8 +13,9 @@ from pathlib import Path
 
 import pytest
 
+from spanreed import agy_platform
 from spanreed import store as store_module
-from spanreed.protocol import Agent, Message, PeerLink
+from spanreed.protocol import Agent, AgyRow, Message, PeerLink
 from spanreed.store import (
     StateStore,
     format_age,
@@ -130,13 +132,13 @@ class TestPidOneIsUnknown:
     def test_pid_one_with_no_start_time_is_stale_and_unlisted(
         self, store: StateStore, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The macOS shape: no /proc, so ``pid_start`` is None and only kill(1, 0) is asked."""
+        """The read failed, so ``pid_start`` is None and only kill(1, 0) is asked."""
 
-        def no_proc(_pid: int) -> int | None:
+        def unreadable(_pid: int) -> int | None:
             return None
 
         with monkeypatch.context() as m:
-            m.setattr(store_module, "pid_start_time", no_proc)
+            m.setattr(store_module, "pid_start_time", unreadable)
             row = store.register_agent(name="orphan", working_dir="/", pid=1)
         assert (row.pid, row.pid_start) == (1, None)
         assert store_module.is_stale(row)
@@ -145,10 +147,10 @@ class TestPidOneIsUnknown:
     def test_pid_one_with_its_real_start_time_is_stale_and_unlisted(
         self, store: StateStore
     ) -> None:
-        """The Linux shape: init's start time is captured and matches forever."""
+        """Init's start time is captured and matches forever."""
         start = store_module.pid_start_time(1)
         if start is None:
-            pytest.skip("pid 1's start time is unreadable here (no /proc)")
+            pytest.skip("pid 1's start time is unreadable here")
         row = store.register_agent(name="orphan", working_dir="/", pid=1)
         assert (row.pid, row.pid_start) == (1, start)
         assert store_module.is_stale(row)
@@ -364,7 +366,7 @@ class TestStaleness:
         assert not store_module.is_stale(agent)
 
     def test_live_pid_without_start_time_is_not_stale(self) -> None:
-        """Degradation path (no /proc, e.g. macOS): trust the bare PID check
+        """Degradation path (the read failed at registration): trust the bare PID check
         rather than flagging every agent stale."""
         agent = Agent(
             agent_id="x",
@@ -386,6 +388,112 @@ class TestStaleness:
             last_seen=datetime.now(UTC),
         )
         assert store_module.is_stale(agent)
+
+
+class DarwinProcs:
+    """A simulated macOS process table: what ``sysctl`` answers for each pid."""
+
+    RUNNING = 2
+    ZOMBIE = 5
+
+    def __init__(self) -> None:
+        self._raw: dict[int, bytes] = {}
+
+    def set(self, pid: int, start_us: int, p_stat: int = RUNNING) -> None:
+        raw = bytearray(648)
+        struct.pack_into("<qi", raw, 0, *divmod(start_us, 1_000_000))
+        struct.pack_into("<b", raw, 36, p_stat)
+        struct.pack_into("<i", raw, 40, pid)
+        self._raw[pid] = bytes(raw)
+
+    def sysctl(self, pid: int) -> bytes | None:
+        return self._raw.get(pid)
+
+    def fail(self, pid: int) -> None:
+        del self._raw[pid]
+
+
+class TestDarwinStartTimes:
+    """Issue #31: on macOS the reuse guard runs, on start times from ``sysctl``.
+
+    Simulated: the platform and the ``kinfo_proc`` bytes are faked; ``kill`` is
+    asked for real about this process.
+    """
+
+    START = 1_700_000_000_000_250
+
+    @pytest.fixture
+    def procs(self, monkeypatch: pytest.MonkeyPatch) -> DarwinProcs:
+        table = DarwinProcs()
+        table.set(os.getpid(), self.START)
+        monkeypatch.setattr(agy_platform, "current_platform", lambda: "darwin")
+        monkeypatch.setattr(agy_platform, "_darwin_sysctl", table.sysctl)
+        return table
+
+    def _register(self, store: StateStore, agy: AgyRow | None = None) -> Agent:
+        return store.register_agent(
+            name="mac", working_dir="/x", pid=os.getpid(), agent_id="agent-mac", agy=agy
+        )
+
+    def test_registration_records_it_and_the_agent_is_live(
+        self, store: StateStore, procs: DarwinProcs
+    ) -> None:
+        assert self._register(store).pid_start == self.START
+        assert [a.agent_id for a in store.list_agents()] == ["agent-mac"]
+
+    def test_a_recycled_pid_is_stale(self, store: StateStore, procs: DarwinProcs) -> None:
+        row = self._register(store)
+        link = _peer_link("adolin", bridge_pid=os.getpid(), bridge_pid_start=row.pid_start)
+        assert peer_link_state(link) == "attached"
+        procs.set(os.getpid(), self.START + 1)  # another process now has the pid
+        assert store_module.is_stale(row)
+        assert store.list_agents() == []
+        assert not store_module.process_is_alive(os.getpid(), row.pid_start)
+        assert peer_link_state(link) == "stopped"
+
+    def test_a_row_recorded_with_null_keeps_the_bare_pid_check(
+        self, store: StateStore, procs: DarwinProcs
+    ) -> None:
+        row = self._register(store).model_copy(update={"pid_start": None})
+        assert not store_module.is_stale(row)
+        assert store_module.process_is_alive(os.getpid(), None)
+
+    def test_a_recorded_start_time_that_cannot_be_read_now_is_stale(
+        self, store: StateStore, procs: DarwinProcs
+    ) -> None:
+        """protocol.md, "Liveness": it does not match, the same as on Linux."""
+        row = self._register(store)
+        procs.fail(os.getpid())
+        assert store_module.is_stale(row)
+
+    def test_a_zombie_still_reads_as_present(self, store: StateStore, procs: DarwinProcs) -> None:
+        """As on Linux: the pid and its start time last until it is reaped."""
+        row = self._register(store)
+        procs.set(os.getpid(), self.START, DarwinProcs.ZOMBIE)
+        assert not store_module.is_stale(row)
+
+    def test_pid_one_is_read_but_never_alive(self, procs: DarwinProcs) -> None:
+        procs.set(1, self.START)
+        assert store_module.pid_start_time(1) == self.START
+        assert not store_module.process_is_alive(1, self.START)
+
+    def test_reregistering_a_null_row_keeps_its_agy_state(
+        self, store: StateStore, procs: DarwinProcs
+    ) -> None:
+        """An agy row an older spanreed wrote has no start time. Gaining one is not
+        another process taking it over, so a not-live row must not turn live."""
+        off = AgyRow(wake="off", note="why")
+        row = self._register(store, agy=off).model_copy(update={"pid_start": None})
+        store._write_registry_unlocked([row])  # pyright: ignore[reportPrivateUsage]
+        again = self._register(store)
+        assert (again.pid_start, again.agy) == (self.START, off)
+
+    def test_reregistering_on_a_recycled_pid_clears_the_agy_state(
+        self, store: StateStore, procs: DarwinProcs
+    ) -> None:
+        self._register(store, agy=AgyRow(wake="on", note=None))
+        procs.set(os.getpid(), self.START + 1)
+        assert self._register(store).agy is None
 
 
 # ------------------------------------------------------- cross-host bridge primitives

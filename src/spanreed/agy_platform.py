@@ -1,4 +1,7 @@
-"""Platform reads for Antigravity sessions: Linux (``/proc``) and macOS (``sysctl``).
+"""Platform reads: Linux (``/proc``) and macOS (``sysctl``).
+
+Written for Antigravity sessions. :func:`start_time` is also the bus-wide
+start-time reader, behind :func:`spanreed.store.pid_start_time`.
 
 ``docs/architecture.md``, "Linux and macOS", names each check and its two forms.
 The Linux forms are measured, and so are the macOS forms, on a GitHub macOS
@@ -93,7 +96,8 @@ def _linux_proc_info(pid: int) -> ProcInfo | None:
 #   char p_stat;                                                                         @36
 #   pid_t p_pid;                                                                         @40
 # struct timeval is { long tv_sec; int tv_usec } (16 bytes with padding).
-# sizeof(struct kinfo_proc) is 648. Not measured: there is no Mac to run this on.
+# sizeof(struct kinfo_proc) is 648. The reads built on it passed on a macOS
+# runner (findings.md, Test 22).
 _CTL_KERN = 1
 _KERN_PROC = 14
 _KERN_PROC_PID = 1
@@ -138,11 +142,10 @@ def proc_info(
 
     Linux: ``/proc/<pid>/stat`` field 22 (clock ticks since boot). macOS:
     ``kinfo_proc.p_starttime`` in microseconds since the epoch. ``None`` when the
-    read cannot answer, including on any other platform.
+    read cannot answer, including on any other platform. Pid 1 is read like any
+    other; that it never counts as alive is the liveness callers' rule.
     """
     platform = platform or current_platform()
-    if pid <= 1:
-        return None
     if platform == "linux":
         return _linux_proc_info(pid)
     if platform == "darwin":
@@ -155,8 +158,9 @@ def start_time(
 ) -> int | None:
     """``pid``'s start time in this platform's form, or ``None`` if it cannot be read.
 
-    The one form for writing and for comparing ``pid_start``, ``waker_pid_start``
-    and the hook's own start (architecture.md, "One start-time form per platform").
+    The one form for writing and for comparing every ``pid_start`` on the bus
+    (registry rows, peer links, sleepers, agy records) and the hook's own start
+    (architecture.md, "One start-time form per platform").
     """
     info = proc_info(pid, platform=platform, sysctl=sysctl)
     return info.start if info is not None else None

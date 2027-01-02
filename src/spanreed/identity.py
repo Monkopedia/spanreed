@@ -119,7 +119,7 @@ def session_agent_identity(
     )
     if agent.pid_start is None:
         # The staleness filter above leans on pid_start to catch pid reuse; with
-        # no start time recorded (macOS has no /proc) it could not run, and this
+        # no start time recorded (the read failed) it could not run, and this
         # match rests on the bare pid alone. Say so rather than let the sentence
         # above sound more certain than it is.
         #
@@ -129,7 +129,7 @@ def session_agent_identity(
         # working_dir, so it derives a different id — a hijack disagrees by
         # construction and cannot reach the branch above. Restricting the note
         # here therefore gives up nothing; it is not a concession to noise.
-        # (Cost is real too — on macOS every entry has pid_start None, so an
+        # (Cost is real too — on a host where the read always fails, an
         # unconditional note would fire on every call — but that is a bonus,
         # not the argument.)
         warning += (
